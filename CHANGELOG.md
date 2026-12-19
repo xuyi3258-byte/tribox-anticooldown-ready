@@ -5,6 +5,11 @@
 
 ## Unreleased
 
+- 新增通俗版使用指引 `docs/使用指引.md`（适合谁/不适合谁、
+  准备清单、一步步部署、注意事项红线、故障排查表、FAQ），
+  README/README.en 首屏加指引链接；修正部署清单克隆地址
+  指向开箱版仓库。
+
 - 开箱即用版：入口 `examples/keeper_main.py` 提供 `--init`
   （生成 `config.json` + `.env` 模板）、`--check` 只读验证、
   默认影子运行（主循环/`--once`）、确认后 `--execute`；

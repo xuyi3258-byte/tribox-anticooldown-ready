@@ -24,8 +24,8 @@ README 讲原理与边界，本文是照着做的顺序清单：克隆 → `--in
 ## 1. 初始化与填配置
 
 ```bash
-git clone https://github.com/xuyi3258-byte/tribox-anticooldown-kit.git
-cd tribox-anticooldown-kit
+git clone https://github.com/xuyi3258-byte/tribox-anticooldown-ready.git
+cd tribox-anticooldown-ready
 python3 examples/keeper_main.py --init   # 生成 config.json + .env 模板
 ```
 

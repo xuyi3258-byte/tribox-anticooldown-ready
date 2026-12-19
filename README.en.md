@@ -4,7 +4,7 @@
 
 
 
-[中文](README.md) · English (this file, abridged — the Chinese README is authoritative)
+[中文](README.md) · English (this file, abridged — the Chinese README is authoritative) · 📖 [User guide (Chinese, plain-language: who it's for / step-by-step / red lines / troubleshooting / FAQ)](docs/使用指引.md) · [Deployment checklist (Chinese)](docs/deployment.md)
 
 Anti-cooldown rotation kit for free-tier hosts: rotate 2–5 machines that
 "idle-pause, have a continuous-run cap, and enter forced cooldown past the
