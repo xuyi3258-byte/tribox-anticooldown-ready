@@ -5,6 +5,12 @@
 
 ## Unreleased
 
+- 修复 `keeper_main.py` generic 平台 `--check` 必报错：
+  `platform` 段先剥离 `type`/`api_base_env`、由 env 补
+  `base_url`、`paths.state` 兼容映射为 `get_state` 后再
+  传 `GenericHttpAdapter.from_config`；`--init` 模板
+  路径键同步改 `get_state`。
+
 - 新增通俗版使用指引 `docs/使用指引.md`（适合谁/不适合谁、
   准备清单、一步步部署、注意事项红线、故障排查表、FAQ），
   README/README.en 首屏加指引链接；修正部署清单克隆地址
