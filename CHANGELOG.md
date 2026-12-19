@@ -1,0 +1,97 @@
+# Changelog
+
+本项目直接接管线上机器的启停，请不要盲目跟 `main` 最新提交：用 tag 版本，
+升级前看本文件里标注的破坏性变更（调度算法 / 配置字段变化会明确写出）。
+
+## Unreleased
+
+- 开箱即用版：入口 `examples/keeper_main.py` 提供 `--init`
+  （生成 `config.json` + `.env` 模板）、`--check` 只读验证、
+  默认影子运行（主循环/`--once`）、确认后 `--execute`；
+  通用平台改 `config.json` 的 `platform` 段即可，不必改调度
+  代码。常驻提供 Docker/systemd/cron 三种模板，哨兵提供
+  一键部署脚本且默认 `probe_only`。README/README.en 首屏
+  改为 5 分钟快速开始（跑到影子模式），`docs/deployment.md`
+  改为新流程清单；明示仍须用户提供平台 API 密钥、keeper
+  常驻位置与入口流量切换方式，不夸大为零配置，安全铁律
+  （休息机禁探活、Fail-Closed）与影子运行 1~2 周建议不变。
+
+- 代码级审查（6 高危+7 中危+低危）+ 自发深度审计一次性修复：
+  `Keeper.plan` 同 tick 双唤醒防护（cover/prewarm 与冷启动互斥、
+  duty==next 配置保护）、keeper 跨进程 flock 内重载磁盘状态、
+  心跳 fence 必须等于 arbiter 当前令牌（未来令牌毒化防护）、
+  哨兵 8 秒探活后唤醒前复核版本/心跳新鲜度、Cache API 内部
+  快照改可缓存头、模拟孤机冷却后自恢复（N=2 极端不可用
+  3032→780 分钟、爬虫残余 2622→859，结果表已更新）；
+  RefreshEpoch.should_run 跨进程重载、arbiter/epoch/keeper/队列
+  先写盘后提交内存（防状态撕裂）、execute 崩溃恢复 Fail-Closed
+  （预期前置状态才重放、空 tick_id 拒绝、未决 intent 不覆盖、
+  循环内 fence 复核、恢复重放存储的 intent）、适配器冷却不
+  降级为 suspended + cooldown_until 严格校验（NaN/无时区/类型/
+  外层 id）、哨兵状态字段校验/stale 恢复清失败计数/冷启动期
+  不累加失败/wake 冷却返回值如实、PendingQueue 初始化加锁+
+  隔离失败 Fail-Closed、心跳跨 boot 墙钟顺序+seq 类型；
+  低危：load_config 严格校验、预热窗抖动公式、fd 泄漏、ticks
+  裁剪、适配器空串不回退 env/URL 细节/Retry-After/env 拼写、
+  哨兵限流同分钟淘汰。新增模糊/性质测试（plan 不变量 4000 例
+  随机状态：永不双唤醒、永不 suspend 值班机）。**破坏性**：
+  心跳 fence 必须等于 arbiter 当前令牌；未决 intent 期间新
+  tick 写操作被拒（须重试原 tick）；`rotation_feasibility`
+  新增预热窗抖动检查（旧参数可能新报不可行）。
+
+- Gemini + ChatGPT 合并审查一次性修复：keeper 交班后 suspend 前确认
+  新值班 running、冷启动 Fail-Closed（未知/他人 running 不冷启动）、
+  duty down 可 start、probe 结果上报、执行意图账本+崩溃恢复复核、
+  tick 账本按龄修剪、心跳跨 boot 重放退役+5 秒时钟容忍、fence 与
+  arbiter 对齐、keeper/epoch 跨进程 flock；scheduler 严格数值校验、
+  PendingQueue 缺失清幽灵/OSError 不隔离健康队列/`__len__` 重载、
+  `phase_offsets` 改为与轮班表一致的 index×班长；适配器 HTTPException
+  捕获、Retry-After 不跨 attempt、cooldown_until 毫秒/ISO、占位符
+  子域名、machine id 逐个校验、env 前缀收窄、get_all_states 并行；
+  哨兵 seq 安全整数、dutyResumedAt 秒制、lastWakeAt 保留、
+  heartbeat_stale 恢复清除、限流前置、probe_only 不再报 wake_one、
+  baseUrl 尾斜杠/凭据 trim/cache-control/响应体 cancel；模拟
+  suspend 漏触发、全局最低上限、冷却精确 60 分钟、pick_next 避近
+  上限（结果表已更新）；单一配置源 `load_config`（`run_cap_tiers`
+  更名、`cooldown_tier_minutes`）、生产入口 `examples/keeper_main.py`。
+  **破坏性**：`phase_offsets` 语义变更；哨兵 `dutyResumedAt` 按秒
+  解读（毫秒兼容）；config `cooldown_tiers` 更名为 `run_cap_tiers`
+  （旧名仍兼容）。KV→Durable Object 与 fencing 非完整分布式锁的
+  边界已在 README 写明。
+
+- Gemini 代码级审查修复：哨兵 `lastHeartbeatAt` 与 cron `updatedAt` 拆分
+  （陈旧判定不再被 cron 自刷新掩盖）、heartbeat `seq` 强制非负整数且
+  同 fence 全局单调（防跨 dutyId 重放回滚）、唤醒冷却成功失败都约束、
+  健康探活要求 JSON `ok:true` 且不跟随重定向、wake base/id/幂等头校验、
+  KV 回写前重读防 lost-update、限流按过期淘汰、token 定长哈希比对；
+  适配器移除歧义状态别名（idle/stopped/offline 改为 unknown）、占位符
+  精确匹配、base URL 结构校验、timeout 有限性、Retry-After HTTP-date、
+  响应字节上限、单逻辑调用 deadline 预算。README 新增哨兵定位与
+  跨文件契约表。**破坏性**：哨兵心跳 `seq` 现在必填非负整数；
+  `/health` 必须返回 JSON `{"ok": true}` 才算健康。
+
+## v0.1.0
+
+首个带 tag 的版本。此前的主要演进（按时间顺序，细节见 git 历史）：
+
+- 调度核心：相位错开轮班（班长 / N）、eff duty 与 PAD 提前交班、
+  `may_touch` Fail-Closed 探活门控、fencing token 单调仲裁、
+  pending 部署队列（只 supersede 同 target、永不截断、原子写）。
+- Fail-Closed keeper 骨架 + heartbeat 防假活（boot_id / seq / 单调钟 /
+  墙钟年龄四重校验）；keeper / fencing / epoch 状态可持久化跨重启。
+- 外部哨兵（Cloudflare Workers 风格）：只探值班机、冷启动容忍、
+  最多唤醒一台；`SENTINEL_MODE=probe_only`（默认，无密钥）/ `wake`
+  显式二选一，心跳过期不探不唤醒。
+- 多账号适配器示例：每账号独立 key + machine→account 映射、跨账号
+  拒绝、单账号故障隔离、配置不全 Fail-Closed；429/5xx 有界重试、
+  409 不盲重试。
+- 极端模拟 N=2/3/4/5（固定种子可复现，见 `sim/RESULTS.md`）与
+  全新部署冷启动修复（无人唤醒、错过预热窗、交班后 suspend 旧值班）。
+- 文档补强：入口层防误探活硬约束、查状态 API 无副作用验证、
+  fencing 存储与 KV 一致性边界、哨兵/keeper 脑裂窗口、
+  参数可行性公式（含代码校验 `rotation_feasibility`）、
+  API 长故障冷恢复对账、影子运行量化验收、Mermaid 架构/甘特图、
+  英文版 README。
+- 工程化：CI（Python 3.10/3.12 + Node 哨兵测试 + 模拟结果回归）、
+  `pyproject.toml`（零第三方依赖）、`SECURITY.md`、部署模板
+  （systemd / cron flock / wrangler.toml 示例）。

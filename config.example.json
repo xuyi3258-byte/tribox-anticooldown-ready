@@ -1,0 +1,73 @@
+{
+  "_comment": "Copy to config.json and replace every placeholder. Never put credentials in this file: secrets come from environment variables only.",
+  "cooldown_minutes": 60,
+  "idle_pause_minutes": 30,
+  "keeper": {
+    "_comment": "fail_closed must stay true: unknown API state means touch nothing.",
+    "api_timeout_seconds": 10,
+    "fail_closed": true,
+    "tick_seconds": 60,
+    "suspend_after_minutes": 5
+  },
+  "machines": [
+    {
+      "account": "A",
+      "base_url": "https://machine-a.example.com",
+      "id": "machine-a",
+      "role": "service"
+    },
+    {
+      "account": "B",
+      "base_url": "https://machine-b.example.com",
+      "id": "machine-b",
+      "role": "service"
+    },
+    {
+      "account": "C",
+      "base_url": "https://machine-c.example.com",
+      "id": "machine-c",
+      "role": "coordinator"
+    }
+  ],
+  "_machines_comment": "account is the ACCOUNT_<LABEL> env prefix owning this machine (one provider account per machine is the usual free-tier shape); API keys come from environment variables only, never this file.",
+  "pad_skip": {
+    "_comment": "pad_minutes: hand over this long before the run cap. guard_minutes: coordinator heavy work only in the middle of a shift, this far from either handover.",
+    "guard_minutes": 45,
+    "pad_minutes": 15
+  },
+  "prewarm_minutes": 5,
+  "run_cap_minutes": 120,
+  "sentinel": {
+    "_comment": "Token is read from the SENTINEL_TOKEN environment variable / secret binding, never from this file. SENTINEL_MODE=probe_only (default: no provider credential, records needsWake) or wake (implement wakeMachine, credential only as a Worker secret).",
+    "base_url": "https://sentinel.example.com",
+    "enabled": false,
+    "token_env": "SENTINEL_TOKEN"
+  },
+  "shift_minutes": 180,
+  "run_cap_tiers": [
+    120,
+    240,
+    480
+  ],
+  "_run_cap_tiers_comment": "continuous-run cap ladder (tier-up after cooldown); NOT cooldown durations",
+  "cooldown_tier_minutes": [
+    15,
+    75,
+    135
+  ],
+  "_cooldown_comment": "cooldown_minutes is the planning scalar; cooldown_tier_minutes optionally lists escalating cooldowns (example platform approx 5-20/60-75/120-135, planning uses the worst tier). Verify against your platform.",
+  "platform": {
+    "type": "instabox",
+    "_comment": "instabox or generic_http; generic_http paths/auth/state_map here, secrets in .env"
+  },
+  "rotation": {
+    "anchor_epoch": 0,
+    "_comment": "--init sets to now; duty rotates every effective shift from this anchor"
+  },
+  "entry": {
+    "target_file": "",
+    "webhook_url": "",
+    "token_env": "ENTRY_TOKEN",
+    "_comment": "optional entry-layer duty push (file and/or https webhook)"
+  }
+}
