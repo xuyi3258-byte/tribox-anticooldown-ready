@@ -5,6 +5,21 @@
 
 ## Unreleased
 
+- Gemini 审计轮（基于截断上传，逐条核实后修真问题）：fence
+  resync CAS+耗尽告警、PendingQueue 损坏隔离告警+.corrupt
+  只留 5、executed_ticks 容量 1000→16384、未来时间戳拒收
+  不钳制、handover 硬超时+回滚锚定 last_confirmed_healthy、
+  entry floor-reset 协议明示、凭证目的地 IP 字面量私网/
+  元数据拒绝（entry 上游保留 RFC1918）、URL 查重规范化、
+  not_ready/候选 flap 锚定、p95 线性插值、影子零写入
+  回归、http 看门狗 socket 关闭+worker 上限、may_touch
+  状态年龄 TTL、RefreshEpoch 祖先 fsync、队列条数上限。
+  假/不适用项（双重编码一层解码契约、mkstemp 权限窗口、
+  _OversizedQueueInt 下游）已核实不改。Python 849 项 OK
+  （skipped=1）、sentinel 44/44。行为变更均为 fail-closed：
+  未来 >300s 时间戳、私网凭证 URL、队列 >10000 条以前
+  放行现在拒绝。
+
 - tick 超时/日志口径/env 冲突/生成文件权限/entry 内存预算/
   deployment Docker 口径/health reserve 释放时序七项必修：
   ① **cron/systemd 单 tick 超时 110/120 秒放大到 300 秒**——

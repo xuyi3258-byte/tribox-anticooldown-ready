@@ -27,6 +27,7 @@ first, and shadow-run before trusting it with real machines.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import math
 import sys
@@ -38,14 +39,16 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Protocol, Sequence
 
 try:  # package import (src.keeper) or flat layout (core bundle)
-    from .scheduler import (FencingArbiter, _atomic_write_json, _file_lock,
+    from .scheduler import (MAX_TIMING_MINUTES, FencingArbiter,
+                            _atomic_write_json, _file_lock,
                             _loads_strict, _read_state_text, may_touch,
-                            should_pad_handover)
+                            _resolve_state_path, should_pad_handover)
 except ImportError:  # run from src/ or flat: scheduler sits beside keeper
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from scheduler import (FencingArbiter, _atomic_write_json, _file_lock,
+    from scheduler import (MAX_TIMING_MINUTES, FencingArbiter,
+                           _atomic_write_json, _file_lock,
                            _loads_strict, _read_state_text, may_touch,
-                           should_pad_handover)
+                           _resolve_state_path, should_pad_handover)
 
 KNOWN_STATES = ("running", "suspended", "cooldown", "down")
 ACTION_WHITELIST = ("none", "probe", "resume", "suspend", "start")
@@ -68,6 +71,30 @@ MAX_SEQ_COUNTER = 1_000_000_000
 # every later fence comparison.  The effective cap is the
 # arbiter's own max_fence when that is smaller.
 MAX_FENCE_COUNTER = 1_000_000_000
+# Executed-tick ledger capacity.  Retention is 7 days; at a
+# 60 s tick that is 10,080 ticks, so the old 1,000-entry cap
+# silently evicted ticks after ~16.7 h and an ancient tick id
+# became re-executable long before its retention expired
+# (capacity inversion).  16,384 covers a 60 s tick for the
+# full 7 days with headroom, and _pruned_ticks additionally
+# byte-bounds the ledger so it cannot outgrow the 1 MiB
+# state-file cap with long tick ids.
+MAX_EXECUTED_TICKS = 16_384
+EXECUTED_TICK_RETENTION_SECONDS = 7 * 24 * 3600
+# Retired boot ids remembered per machine (replay guard).
+# Rolling past this forgets the oldest boot; 64 reboots of
+# history is far beyond any replay window (wall-age freshness
+# rejects old packets anyway), at ~2 KiB per machine.
+MAX_RETIRED_BOOTS = 64
+MAX_HEARTBEATS = 4096
+MAX_PENDING_ACTIONS = 4096
+MAX_TICK_ID_CHARS = 256
+# Persisted wall timestamps further than this into the future
+# are poison (clock step / forged floor): rejected as corrupt
+# rather than clamped down, because clamping a floor down is
+# what replays already-executed work.  Fix the clock/state
+# explicitly; never silently reset.
+MAX_FUTURE_SKEW_SECONDS = 300.0
 
 
 class PlatformClient(Protocol):
@@ -124,6 +151,11 @@ class Heartbeat:
         )
 
     def advance(self) -> "Heartbeat":
+        if isinstance(self.seq, bool) or not isinstance(self.seq, int) \
+                or self.seq >= MAX_SEQ_COUNTER:
+            raise ValueError(
+                "heartbeat seq counter exhausted/corrupt; "
+                "refusing to advance past the cap")
         return Heartbeat(
             machine_id=self.machine_id,
             boot_id=self.boot_id,
@@ -148,7 +180,26 @@ def _finite_number(value: Any) -> bool:
         return False
 
 
-def _normalize_pending_intent(pending: Any) -> Optional[dict]:
+def _pending_intent_digest(tick_id: str, seq: int,
+                           actions: list, at: float) -> str:
+    """Hash snapshot anchoring a pending intent's contents.
+
+    Written with the intent before any platform call and
+    verified on load: an intent whose actions were edited on
+    disk (tamper / torn merge / stale restore) no longer
+    matches its digest and is corrupt, instead of replaying
+    actions nobody planned.  Legacy intents without a digest
+    still load (they predate the field); every intent this
+    code writes carries one."""
+    canonical = json.dumps(
+        [tick_id, seq, actions, at],
+        ensure_ascii=False, separators=(",", ":"),
+        sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _normalize_pending_intent(pending: Any, *,
+                              now: Optional[float] = None) -> Optional[dict]:
     """A pending intent rebuilt from exactly its schema fields.
 
     ``{tick_id, seq, actions: [[action, machine_id, reason]], at}``
@@ -169,26 +220,44 @@ def _normalize_pending_intent(pending: Any) -> Optional[dict]:
             "corrupt keeper state; pending_intent must be object/null")
     acts = pending.get("actions")
     seq = pending.get("seq", 0)
+    at = pending.get("at", 0)
+    moment = time.time() if now is None else now
     if (not isinstance(pending.get("tick_id"), str)
             or not pending.get("tick_id")
+            or len(pending["tick_id"]) > MAX_TICK_ID_CHARS
             or isinstance(seq, bool) or not isinstance(seq, int)
             or seq < 0 or seq > MAX_SEQ_COUNTER
-            or not _finite_number(pending.get("at", 0))
+            or not _finite_number(at) or at < 0
+            or at > moment + MAX_FUTURE_SKEW_SECONDS
             or not isinstance(acts, list)
+            or len(acts) > MAX_PENDING_ACTIONS
             or any(not isinstance(a, (list, tuple)) or len(a) != 3
                    or a[0] not in ACTION_WHITELIST
                    or not (a[1] is None
-                           or (isinstance(a[1], str) and a[1]))
+                           or (isinstance(a[1], str) and a[1]
+                               and len(a[1]) <= 128))
                    or (a[0] != "none" and a[1] is None)
-                   or not isinstance(a[2], str)
+                   or not isinstance(a[2], str) or len(a[2]) > 512
                    for a in acts)):
         raise ValueError("corrupt keeper state; bad pending_intent")
-    return {
+    rebuilt = {
         "tick_id": pending["tick_id"],
         "seq": seq,
         "actions": [[a[0], a[1], a[2]] for a in acts],
-        "at": float(pending.get("at", 0)),
+        "at": float(at),
     }
+    digest = pending.get("digest")
+    if digest is not None:
+        if not isinstance(digest, str) or digest != \
+                _pending_intent_digest(
+                    rebuilt["tick_id"], seq,
+                    rebuilt["actions"], rebuilt["at"]):
+            raise ValueError(
+                "corrupt keeper state; pending_intent digest "
+                "mismatch (actions edited after intent was "
+                "written; refusing to replay)")
+        rebuilt["digest"] = digest
+    return rebuilt
 
 
 def _pending_intent_view(pending: Any) -> dict:
@@ -219,7 +288,9 @@ def _pending_intent_view(pending: Any) -> dict:
     if _finite_number(pending.get("at")):
         view["at"] = float(pending["at"])
     acts = pending.get("actions")
-    if isinstance(acts, list):
+    if isinstance(acts, list) and len(acts) > MAX_PENDING_ACTIONS:
+        view["actions"] = [[]]  # malformed marker: discard, don't retain
+    elif isinstance(acts, list):
         view["actions"] = [
             [a[0], a[1], a[2]]
             if isinstance(a, (list, tuple)) and len(a) == 3
@@ -252,27 +323,32 @@ def _normalize_keeper_state(data: Any, *,
     """
     if not isinstance(data, dict):
         raise ValueError("corrupt keeper state; expected JSON object")
+    moment = time.time() if now is None else now
     hbs = data.get("heartbeats", {})
-    if not isinstance(hbs, dict):
+    if not isinstance(hbs, dict) or len(hbs) > MAX_HEARTBEATS:
         raise ValueError("corrupt keeper state; heartbeats must be object")
     heartbeats = {}
     for mid, hb in hbs.items():
-        if not isinstance(mid, str) or not mid or not isinstance(hb, dict):
+        if not isinstance(mid, str) or not mid or len(mid) > 128 \
+                or not isinstance(hb, dict):
             raise ValueError("corrupt keeper state; heartbeat must be object")
         if set(hb) - {"machine_id", "boot_id", "seq", "monotonic_ts",
                       "wall_ts", "fence_token", "state"}:
             raise ValueError("corrupt keeper state; heartbeat extra fields")
-        seq, fence = hb.get("seq"), hb.get("fence_token", 0)
+        seq, fence = hb.get("seq"), hb.get("fence_token")
         if (hb.get("machine_id") != mid
                 or not isinstance(hb.get("boot_id"), str)
-                or not hb.get("boot_id")
+                or not hb.get("boot_id") or len(hb["boot_id"]) > 256
                 or isinstance(seq, bool) or not isinstance(seq, int)
                 or seq < 0 or seq > MAX_SEQ_COUNTER
                 or not _finite_number(hb.get("monotonic_ts"))
+                or hb["monotonic_ts"] < 0
                 or not _finite_number(hb.get("wall_ts"))
+                or hb["wall_ts"] < 0
+                or hb["wall_ts"] > moment + MAX_FUTURE_SKEW_SECONDS
                 or isinstance(fence, bool) or not isinstance(fence, int)
                 or fence < 0 or fence > fence_cap
-                or hb.get("state", "running") not in KNOWN_STATES):
+                or hb.get("state") not in KNOWN_STATES):
             # A persisted fence above the cap (arbiter max_fence,
             # else 1e9) is corrupt/forged: adopting it would poison
             # the slot so every legitimate later heartbeat looks
@@ -285,11 +361,12 @@ def _normalize_keeper_state(data: Any, *,
             "machine_id": mid, "boot_id": hb["boot_id"], "seq": seq,
             "monotonic_ts": float(hb["monotonic_ts"]),
             "wall_ts": float(hb["wall_ts"]), "fence_token": fence,
-            "state": hb.get("state", "running")}
+            "state": hb["state"]}
     raw_ticks = data.get("executed_ticks", {})
     if isinstance(raw_ticks, list):  # legacy format
         stamp = time.time() if now is None else now
-        if any(not isinstance(x, str) or not x for x in raw_ticks):
+        if any(not isinstance(x, str) or not x
+               or len(x) > MAX_TICK_ID_CHARS for x in raw_ticks):
             raise ValueError("corrupt keeper state; bad executed_ticks")
         raw_ticks = {x: stamp for x in raw_ticks}
     if not isinstance(raw_ticks, dict):
@@ -298,10 +375,24 @@ def _normalize_keeper_state(data: Any, *,
     executed = {}
     for tick_id, at in raw_ticks.items():
         if (not isinstance(tick_id, str) or not tick_id
-                or not _finite_number(at) or at < 0):
+                or len(tick_id) > MAX_TICK_ID_CHARS
+                or not _finite_number(at) or at < 0
+                or at > moment + MAX_FUTURE_SKEW_SECONDS):
+            # A future ledger timestamp is a poisoned floor:
+            # adopting it evicts real entries by capacity and
+            # never ages out.  Reject, never clamp down.
             raise ValueError(
                 "corrupt keeper state; bad executed_ticks entry")
         executed[tick_id] = float(at)
+    if len(executed) > MAX_EXECUTED_TICKS:
+        # Capacity trim (newest kept), not corruption: the
+        # runtime discard path ledgers one tick into a full
+        # ledger, and refusing to load would lock the keeper
+        # out entirely.  Retention is still age+capacity
+        # bounded in _pruned_ticks on every write.
+        executed = dict(sorted(
+            executed.items(), key=lambda kv: kv[1])
+            [-MAX_EXECUTED_TICKS:])
     tick_seq = data.get("tick_seq", 0)
     if (isinstance(tick_seq, bool) or not isinstance(tick_seq, int)
             or tick_seq < 0 or tick_seq > MAX_SEQ_COUNTER):
@@ -310,18 +401,32 @@ def _normalize_keeper_state(data: Any, *,
             f"[0, {MAX_SEQ_COUNTER}] (above the seq counter cap is "
             "corrupt/forged, refusing to adopt it)")
     retired_raw = data.get("retired_boots", {})
-    if not isinstance(retired_raw, dict):
+    if not isinstance(retired_raw, dict) \
+            or len(retired_raw) > MAX_HEARTBEATS:
         raise ValueError(
             "corrupt keeper state; retired_boots must be object")
     retired = {}
     for mid, boots in retired_raw.items():
-        if (not isinstance(mid, str) or not mid
+        if (not isinstance(mid, str) or not mid or len(mid) > 128
                 or not isinstance(boots, list)
-                or any(not isinstance(b, str) or not b for b in boots)):
+                or len(boots) > MAX_RETIRED_BOOTS
+                or len(set(boots)) != len(boots)
+                or any(not isinstance(b, str) or not b
+                       or len(b) > 256 for b in boots)):
+            # Over-cap is REJECTED, not silently truncated:
+            # truncating drops the oldest retired boot and
+            # re-admits its replay.  Legitimate writers cap
+            # at MAX_RETIRED_BOOTS themselves.
             raise ValueError("corrupt keeper state; bad retired_boots")
-        retired[mid] = list(boots[-16:])
-    pending = (_normalize_pending_intent(data.get("pending_intent"))
-               if pending_override == "__keep__" else pending_override)
+        retired[mid] = list(boots)
+    pending = (_normalize_pending_intent(
+        data.get("pending_intent"), now=moment)
+        if pending_override == "__keep__" else pending_override)
+    if pending is not None and pending_override == "__keep__":
+        if pending.get("tick_id") in executed:
+            raise ValueError(
+                "corrupt keeper state; pending_intent tick "
+                "already in executed ledger")
     return {
         "heartbeats": heartbeats,
         "executed_ticks": executed,
@@ -344,12 +449,24 @@ def heartbeat_is_fresh(
             or current.seq < 0 or current.seq > MAX_SEQ_COUNTER):
         return False
     if (not isinstance(current.machine_id, str) or not current.machine_id
+            or len(current.machine_id) > 128
             or not isinstance(current.boot_id, str) or not current.boot_id
+            or len(current.boot_id) > 256
             or current.state not in KNOWN_STATES
-            or not _finite_number(current.wall_ts)
+            or isinstance(current.fence_token, bool)
+            or not isinstance(current.fence_token, int)
+            or not 0 <= current.fence_token <= MAX_FENCE_COUNTER
+            or not _finite_number(current.wall_ts) or current.wall_ts < 0
             or not _finite_number(current.monotonic_ts)
+            or current.monotonic_ts < 0
             or not _finite_number(max_age_seconds) or max_age_seconds < 0
             or not _finite_number(clock_skew_seconds) or clock_skew_seconds < 0):
+        return False
+    if previous is not None and (
+            not _finite_number(previous.wall_ts)
+            or not _finite_number(previous.monotonic_ts)
+            or isinstance(previous.seq, bool)
+            or not isinstance(previous.seq, int)):
         return False
     now = time.time() if now_wall is None else now_wall
     if not _finite_number(now):
@@ -372,13 +489,21 @@ def heartbeat_is_fresh(
                 and current.seq <= MAX_SEQ_JUMP)
     # Same boot: seq/monotonic must advance, but only by plausible
     # steps -- a forged jump would poison the slot just like a
-    # replay in reverse.
+    # replay in reverse.  Plausibility is RATE-based: monotonic
+    # time cannot run far ahead of wall time on one boot (a
+    # +3600 s monotonic jump in one interval would reject every
+    # legitimate heartbeat for the next hour), and seq cannot
+    # advance faster than a generous heartbeat rate.  A long
+    # keeper outage still passes: both deltas grow together.
+    # Monotonic lagging wall (VM suspend) stays allowed.
     wall_delta = current.wall_ts - previous.wall_ts
+    monotonic_delta = current.monotonic_ts - previous.monotonic_ts
+    seq_delta = current.seq - previous.seq
     return (
-        previous.seq < current.seq <= previous.seq + MAX_SEQ_JUMP
-        and previous.monotonic_ts < current.monotonic_ts
-        and current.monotonic_ts - previous.monotonic_ts
-            <= max(3600.0, wall_delta + 3600.0)
+        0 < seq_delta <= min(
+            MAX_SEQ_JUMP, 1024 + 10 * max(0.0, wall_delta))
+        and monotonic_delta > 0
+        and monotonic_delta <= max(0.0, wall_delta) + 300.0
         and wall_delta >= -clock_skew_seconds
     )
 
@@ -441,6 +566,7 @@ class Keeper:
     state_path: Optional[str] = None
     holder_id: str = "keeper"
     arbiter: Optional[FencingArbiter] = None
+    require_existing_state: bool = field(default=False, kw_only=True)
     fence_token: Optional[int] = None
     _last_heartbeat: dict[str, Heartbeat] = field(default_factory=dict)
     # tick_id -> executed-at wall time; pruned by age (7 days) and a
@@ -465,10 +591,24 @@ class Keeper:
         return min(raw, MAX_FENCE_COUNTER)
 
     def __post_init__(self) -> None:
-        if not _finite_number(self.prewarm_minutes) or self.prewarm_minutes < 0:
-            raise ValueError("prewarm_minutes must be a finite number >= 0")
-        if not isinstance(self.holder_id, str) or not self.holder_id.strip():
-            raise ValueError("holder_id must be a non-empty string")
+        if not _finite_number(self.prewarm_minutes) \
+                or not 0 <= self.prewarm_minutes <= MAX_TIMING_MINUTES:
+            raise ValueError(
+                "prewarm_minutes must be a finite number in "
+                f"[0, {MAX_TIMING_MINUTES:g}]")
+        if not isinstance(self.holder_id, str) \
+                or not self.holder_id.strip() \
+                or len(self.holder_id) > 256:
+            raise ValueError(
+                "holder_id must be a non-empty string of at "
+                "most 256 chars")
+        if not isinstance(self.require_existing_state, bool):
+            raise ValueError("require_existing_state must be a bool")
+        if self.state_path:
+            self.state_path = str(_resolve_state_path(
+                self.state_path,
+                require_existing=self.require_existing_state,
+                label="keeper"))
         # Constructor parameters are capped like loaded state: an
         # arbiter whose max_fence exceeds the fence cap, or a
         # fence_token above the effective cap, is corrupt/forged
@@ -531,12 +671,30 @@ class Keeper:
         self._state_established = True
 
     @staticmethod
-    def _pruned_ticks(ticks: dict) -> dict:
-        cutoff = time.time() - 7 * 24 * 3600
-        ticks = {k2: v for k2, v in ticks.items() if v >= cutoff}
-        if len(ticks) > 1000:
-            ticks = dict(sorted(ticks.items(), key=lambda kv: kv[1])[-1000:])
-        return ticks
+    def _pruned_ticks(ticks: dict, *, now: Optional[float] = None) -> dict:
+        """Age (7 d) + capacity + byte-bounded ledger prune.
+
+        Capacity must cover the retention at a realistic tick
+        rate (see MAX_EXECUTED_TICKS); the byte bound keeps
+        long tick ids from outgrowing the 1 MiB state cap.
+        Future timestamps past the skew allowance are dropped
+        here only for in-memory callers -- on-disk future
+        entries are corrupt and rejected in normalize."""
+        moment = time.time() if now is None else now
+        cutoff = moment - EXECUTED_TICK_RETENTION_SECONDS
+        kept = {k: v for k, v in ticks.items()
+                if cutoff <= v <= moment + MAX_FUTURE_SKEW_SECONDS}
+        if len(kept) <= MAX_EXECUTED_TICKS and \
+                sum(len(k) + 32 for k in kept) <= 768 * 1024:
+            return kept
+        ordered = sorted(kept.items(), key=lambda kv: kv[1])
+        ordered = ordered[-MAX_EXECUTED_TICKS:]
+        total = sum(len(k) + 32 for k, _ in ordered)
+        drop = 0
+        while total > 768 * 1024 and drop < len(ordered):
+            total -= len(ordered[drop][0]) + 32
+            drop += 1
+        return dict(ordered[drop:])
 
     def _state_payload(self, *, heartbeats=None, executed=None, tick_seq=None,
                        pending="__keep__", retired=None) -> dict:
@@ -592,6 +750,9 @@ class Keeper:
         serving_confirmed: bool = False,
         minutes_since_serving_switch: Optional[float] = None,
         recently_suspended_ids: Optional[Sequence[str]] = None,
+        cover_excluded_ids: Optional[Sequence[str]] = None,
+        states_age_seconds: Optional[float] = None,
+        max_states_age_seconds: float = 300.0,
     ) -> list[KeeperDecision]:
         """Pure Fail-Closed planning.  See class docstring for the
         wake priority order and the serving-aware retire suspend.
@@ -607,9 +768,22 @@ class Keeper:
         early handover (duty run >= cap - ``pad_minutes``), and the
         same PAD line on a cover serving machine triggers a relief
         wake when the rotation duty cannot relieve it itself.
+        ``cover_excluded_ids`` are fault-excluded candidates:
+        skipped while any other cover exists, usable only as a
+        last-resort emergency/PAD relief.  ``states_age_seconds``
+        is the TOCTOU guard: a state snapshot older than
+        ``max_states_age_seconds`` plans nothing.
         """
         if api_ok is not True:
             return [KeeperDecision("none", None, "api_unknown_fail_closed")]
+        if states_age_seconds is not None and (
+                not _finite_number(states_age_seconds)
+                or not _finite_number(max_states_age_seconds)
+                or not 0 <= states_age_seconds
+                <= max_states_age_seconds
+                or max_states_age_seconds <= 0):
+            return [KeeperDecision(
+                "none", None, "stale_state_fail_closed")]
         # Fail-Closed on malformed inputs instead of crashing the
         # tick (TypeError on None/NaN comparisons) or acting on them.
         _nums = [minutes_into_shift, eff_duty, minutes_until_handover,
@@ -627,21 +801,30 @@ class Keeper:
                        or v not in KNOWN_STATES + (None,)
                        for k, v in states.items())
                 or any(not _finite_number(v) for v in _nums)
-                or eff_duty <= 0 or minutes_into_shift < 0
-                or suspend_after_minutes < 0 or pad_minutes < 0
+                or not 0 < eff_duty <= MAX_TIMING_MINUTES
+                or not 0 <= minutes_into_shift <= 1_000_000
+                or abs(minutes_until_handover) > 1_000_000
+                or not 0 <= suspend_after_minutes <= MAX_TIMING_MINUTES
+                or not 0 <= pad_minutes <= MAX_TIMING_MINUTES
                 or (minutes_since_handover is not None
-                    and minutes_since_handover < 0)
-                or (run_cap_minutes is not None and run_cap_minutes <= 0)
+                    and not 0 <= minutes_since_handover <= 1_000_000)
+                or (run_cap_minutes is not None
+                    and not 0 < run_cap_minutes <= MAX_TIMING_MINUTES)
                 or (next_duty_id is not None
-                    and (not isinstance(next_duty_id, str) or not next_duty_id))
+                    and (not isinstance(next_duty_id, str)
+                         or not next_duty_id
+                         or next_duty_id not in states))
                 or (prev_duty_id is not None
-                    and (not isinstance(prev_duty_id, str) or not prev_duty_id))
+                    and (not isinstance(prev_duty_id, str)
+                         or not prev_duty_id
+                         or prev_duty_id not in states))
                 or not isinstance(serving_confirmed, bool)
                 or (serving_id is not None
                     and (not isinstance(serving_id, str) or not serving_id
                          or serving_id not in states))
                 or (minutes_since_serving_switch is not None
-                    and minutes_since_serving_switch < 0)):
+                    and not 0 <= minutes_since_serving_switch
+                    <= 1_000_000)):
             return invalid
         if recently_suspended_ids is not None:
             if (isinstance(recently_suspended_ids, (str, bytes))
@@ -653,11 +836,23 @@ class Keeper:
                     != len(recently_suspended_ids)):
                 return invalid
         recently_suspended = set(recently_suspended_ids or ())
+        if cover_excluded_ids is not None:
+            if (isinstance(cover_excluded_ids, (str, bytes))
+                    or not isinstance(cover_excluded_ids, Sequence)
+                    or any(not isinstance(m, str) or not m
+                           or m not in states
+                           for m in cover_excluded_ids)
+                    or len(set(cover_excluded_ids))
+                    != len(cover_excluded_ids)
+                    or duty_id in cover_excluded_ids):
+                return invalid
+        cover_excluded = set(cover_excluded_ids or ())
         if run_minutes is not None:
             if (not isinstance(run_minutes, Mapping)
                     or run_cap_minutes is None
-                    or any(not isinstance(k, str)
-                           or not _finite_number(v) or v < 0
+                    or any(not isinstance(k, str) or k not in states
+                           or not _finite_number(v)
+                           or not 0 <= v <= 1_000_000
                            for k, v in run_minutes.items())):
                 return invalid
         if fleet_ids is not None:
@@ -680,6 +875,8 @@ class Keeper:
                            for m in cover_candidate_ids)
                     or len(set(cover_candidate_ids)) != len(cover_candidate_ids)
                     or duty_id in cover_candidate_ids
+                    or any(m not in states
+                           for m in cover_candidate_ids)
                     or (fleet_ids is not None and any(
                         m not in fleet_ids for m in cover_candidate_ids))):
                 return invalid
@@ -730,22 +927,32 @@ class Keeper:
             serving_ok and serving_id != duty_id
             and serving_run is not None and not serving_pad_due)
 
-        def cover_candidate(allow_recent: bool = False) -> Optional[str]:
+        def cover_candidate(allow_recent: bool = False,
+                            allow_excluded: bool = False) -> Optional[str]:
             for mid in candidates:
                 if (mid != next_duty_id and mid != serving_id
                         and states.get(mid) == "suspended"
                         and (allow_recent
-                             or mid not in recently_suspended)):
+                             or mid not in recently_suspended)
+                        and (allow_excluded
+                             or mid not in cover_excluded)):
                     return mid
             return None
 
         def emergency_cover_candidate() -> Optional[str]:
-            # Hysteresis yields to availability: when nobody is
-            # confirmed serving, a just-suspended machine is a
-            # legitimate last-resort emergency cover.
+            # Hysteresis/exclusion yield to availability in
+            # tiers: rested candidate, then fault-excluded,
+            # then (only when nobody is confirmed serving) a
+            # just-suspended machine as last resort.  Tiering
+            # is what stops candidate oscillation: a flapping
+            # excluded/recent machine is never preferred over
+            # a rested one, tick after tick.
             cand = cover_candidate()
+            if cand is None:
+                cand = cover_candidate(allow_excluded=True)
             if cand is None and not serving_ok:
-                cand = cover_candidate(allow_recent=True)
+                cand = cover_candidate(
+                    allow_recent=True, allow_excluded=True)
             return cand
 
         def serving_pad_relief() -> Optional[KeeperDecision]:
@@ -769,11 +976,14 @@ class Keeper:
                         and states.get(mid) == "suspended"):
                     return KeeperDecision(
                         "resume", mid, "serving_pad_early_handover")
+            # Serving is about to hit its cap; an excluded or
+            # just-suspended candidate is better than a
+            # cooldown, and once it becomes serving the guard
+            # protects it (no jitter).
+            cand = cover_candidate(allow_excluded=True)
             if cand is None:
-                # Serving is about to hit its cap; a just-suspended
-                # candidate is better than a cooldown, and once it
-                # becomes serving the guard protects it (no jitter).
-                cand = cover_candidate(allow_recent=True)
+                cand = cover_candidate(
+                    allow_recent=True, allow_excluded=True)
             if cand is not None:
                 return KeeperDecision(
                     "resume", cand,
@@ -798,6 +1008,8 @@ class Keeper:
             is_duty=True,
             minutes_into_shift=minutes_into_shift,
             eff_duty=eff_duty,
+            state_age_seconds=states_age_seconds,
+            max_state_age_seconds=max_states_age_seconds,
         ):
             decisions.append(KeeperDecision("probe", duty_id, "duty_in_eff_window"))
 
@@ -918,9 +1130,9 @@ class Keeper:
                 elif (duty_state == "suspended"
                         and minutes_until_handover <= self.prewarm_minutes
                         and cover_fallback_ok
-                        and cover_candidate() is not None):
+                        and (cold_cand := cover_candidate()) is not None):
                     wake = KeeperDecision(
-                        "resume", cover_candidate(),
+                        "resume", cold_cand,
                         "prewarm_cover_candidate"
                         if minutes_until_handover >= 0
                         else "late_prewarm_cover_candidate")
@@ -1054,11 +1266,20 @@ class Keeper:
                 seen.add(key); unique.append(d)
         decisions = unique
         if not decisions:
-            decisions.append(KeeperDecision("none", None, "nothing_due"))
+            # Multi-machine continuous fault: duty known
+            # down/cooldown, nobody confirmed serving, and no
+            # wake target exists -- surface that explicitly
+            # instead of a bland nothing_due an operator (or
+            # alert rule) cannot distinguish from healthy idle.
+            reason = ("no_cover_available"
+                      if duty_state in ("down", "cooldown")
+                      and not serving_ok else "nothing_due")
+            decisions.append(KeeperDecision("none", None, reason))
         return decisions
 
     def execute(self, decisions: list[KeeperDecision], *, api_ok: bool,
-                tick_id: Optional[str] = None) -> list[str]:
+                tick_id: Optional[str] = None,
+                max_duration_seconds: Optional[float] = None) -> list[str]:
         """Execute decisions; refuses everything unless ``api_ok`` is
         exactly True.
 
@@ -1085,14 +1306,36 @@ class Keeper:
           intent is kept and the tick is NOT ledgered, so it stays
           retryable.  Probe-only ticks never overwrite or clear an
           unresolved intent from another tick.
+        * hard duration budget: with ``max_duration_seconds``,
+          no NEW platform call starts after the budget (a call
+          already in flight cannot be safely interrupted, so
+          adapters still need their own timeouts); a timed-out
+          tick keeps its intent un-ledgered and retryable
+          instead of starting suspends on stale information.
         """
         done: list[str] = []
-        if tick_id is not None and (not isinstance(tick_id, str) or tick_id == ""):
-            raise ValueError("tick_id must be a non-empty string or None")
+        if tick_id is not None and (
+                not isinstance(tick_id, str) or tick_id == ""
+                or len(tick_id) > MAX_TICK_ID_CHARS):
+            raise ValueError(
+                "tick_id must be a non-empty string of at most "
+                f"{MAX_TICK_ID_CHARS} chars or None")
+        if max_duration_seconds is not None and (
+                not _finite_number(max_duration_seconds)
+                or not 0 < max_duration_seconds <= 3600):
+            raise ValueError(
+                "max_duration_seconds must be finite, > 0 and "
+                "<= 3600 or None")
         if api_ok is not True:
             return done
         if not isinstance(decisions, (list, tuple)):
             raise ValueError("decisions must be a list of KeeperDecision")
+        if len(decisions) > MAX_PENDING_ACTIONS:
+            raise ValueError(
+                f"decisions exceed {MAX_PENDING_ACTIONS} entries; "
+                "refusing to execute an unbounded tick")
+        deadline = (None if max_duration_seconds is None
+                    else time.monotonic() + float(max_duration_seconds))
         with self._lock, self._flock():
             self._load_from_disk()  # cross-process: never act on stale memory
             if self.arbiter is not None:
@@ -1121,12 +1364,16 @@ class Keeper:
                 machine_id = getattr(d, "machine_id", None)
                 reason = getattr(d, "reason", "")
                 if (action not in ACTION_WHITELIST
-                        or not isinstance(reason, str)
+                        or not isinstance(reason, str) or len(reason) > 512
                         or (action != "none" and (
-                            not isinstance(machine_id, str) or not machine_id))
+                            not isinstance(machine_id, str)
+                            or not machine_id or len(machine_id) > 128))
                         or (action == "none" and machine_id is not None
-                            and not isinstance(machine_id, str))):
-                    done.append(f"invalid:{action}:{machine_id}:{reason}")
+                            and (not isinstance(machine_id, str)
+                                 or len(machine_id) > 128))):
+                    done.append(
+                        f"invalid:{action}:{machine_id}:"
+                        f"{str(reason)[:128]}")
                     continue
                 if (action, machine_id) in seen:
                     continue
@@ -1171,13 +1418,23 @@ class Keeper:
                     "actions": [[d.action, d.machine_id, d.reason]
                                 for d in ordered],
                     "at": time.time()}
+                intent["digest"] = _pending_intent_digest(
+                    intent["tick_id"], new_seq,
+                    intent["actions"], intent["at"])
                 self._persist(self._state_payload(tick_seq=new_seq, pending=intent))
                 self._tick_seq, self._pending_intent = new_seq, intent
             wake_failed = False
             recovery_unknown = False
+            timed_out = False
             for d in ordered:
                 if d.machine_id is None or d.action == "none":
                     continue
+                if deadline is not None \
+                        and time.monotonic() >= deadline:
+                    timed_out = True
+                    done.append(
+                        f"timeout:{d.action}:{d.machine_id}:{d.reason}")
+                    break
                 # Re-validate fencing before EVERY write: a slow first
                 # action may span another coordinator taking a newer
                 # token; stale-token writes must stop mid-tick.
@@ -1250,7 +1507,8 @@ class Keeper:
                         wake_failed = True
                     continue
                 done.append(f"{d.action}:{d.machine_id}:{d.reason}")
-            if tick_id is not None and not recovery_unknown:
+            if tick_id is not None and not recovery_unknown \
+                    and not timed_out:
                 # Ledger the tick.  Clear the intent only if it is
                 # this tick's (recovery or just-created); a probe-only
                 # tick must preserve another tick's unresolved intent.
@@ -1266,36 +1524,90 @@ class Keeper:
                     self._pending_intent = None
             elif tick_id is None:
                 self._executed_ticks = self._pruned_ticks(self._executed_ticks)
-            # recovery_unknown: intent kept, tick not ledgered --
-            # retrying the same tick_id re-checks live state.
+            # recovery_unknown / timed_out: intent kept, tick
+            # not ledgered -- retrying the same tick_id
+            # re-checks live state per action.
         return done
+
+    def pending_intent_info(self) -> Optional[dict]:
+        """Snapshot of the unresolved intent (or None), with age.
+
+        The intent blocks new write ticks by design; this is
+        the operator's window into WHAT is blocking and for
+        how long, so a stuck intent is an alertable condition
+        rather than a silent stall."""
+        with self._lock, self._flock():
+            self._load_from_disk()
+            if not self._pending_intent:
+                return None
+            info = dict(self._pending_intent)
+            info["actions"] = [list(a) for a in info.get("actions", [])]
+            info["age_seconds"] = max(
+                0.0, time.time() - float(info.get("at", 0)))
+            return info
+
+    def discard_pending_intent(self, expected_tick_id: str) -> bool:
+        """Operator-confirmed discard of a stuck pending intent.
+
+        Automatic expiry would be unsafe (the actions may have
+        partially applied), so this is explicit: the caller
+        must name the exact tick, having verified live state
+        out of band.  The tick is LEDGERED as executed, so it
+        can never replay later; new ticks then unblock.  The
+        runtime's stale-intent path does the same on disk --
+        this is the keeper-side equivalent for direct users."""
+        if not isinstance(expected_tick_id, str) \
+                or not expected_tick_id:
+            return False
+        with self._lock, self._flock():
+            self._load_from_disk()
+            if not self._pending_intent or \
+                    self._pending_intent.get("tick_id") \
+                    != expected_tick_id:
+                return False
+            new_ticks = dict(self._executed_ticks)
+            new_ticks[expected_tick_id] = time.time()
+            new_ticks = self._pruned_ticks(new_ticks)
+            self._persist(self._state_payload(
+                executed=new_ticks, pending=None))
+            self._executed_ticks = new_ticks
+            self._pending_intent = None
+            return True
 
     def observe_heartbeat(self, hb: Heartbeat) -> bool:
         # A fence above the arbiter ceiling is corrupt/forged; storing
         # it would poison this machine's slot (every legitimate later
         # heartbeat would look stale by comparison).
         if (not isinstance(hb.machine_id, str) or not hb.machine_id
+                or len(hb.machine_id) > 128
                 or not isinstance(hb.boot_id, str) or not hb.boot_id
+                or len(hb.boot_id) > 256
                 or hb.state not in KNOWN_STATES
-                or not _finite_number(hb.wall_ts)
-                or not _finite_number(hb.monotonic_ts)):
+                or not _finite_number(hb.wall_ts) or hb.wall_ts < 0
+                or not _finite_number(hb.monotonic_ts)
+                or hb.monotonic_ts < 0):
             return False
         if (isinstance(hb.fence_token, bool)
                 or not isinstance(hb.fence_token, int)
                 or not 0 <= hb.fence_token <= self._fence_cap()):
             return False
-        if self.arbiter is not None:
-            # Reload the arbiter under its lock, and require EXACTLY
-            # the current token: a forged future-but-in-range token
-            # (e.g. max_fence-1) would otherwise poison the slot so
-            # every real heartbeat afterwards looks stale.  The
-            # arbiter is the sole issuer; peers adopt via observe().
-            cur_token, _holder = self.arbiter.current()
-            if hb.fence_token != cur_token:
-                return False
         with self._lock, self._flock():
             self._load_from_disk()
+            if self.arbiter is not None:
+                # Require EXACTLY the current token, checked
+                # under the keeper lock (same lock order as
+                # execute): a forged future-but-in-range token
+                # (e.g. max_fence-1) would otherwise poison the
+                # slot so every real heartbeat afterwards looks
+                # stale.  The arbiter is the sole issuer; peers
+                # adopt via observe().
+                cur_token, _holder = self.arbiter.current()
+                if hb.fence_token != cur_token:
+                    return False
             prev = self._last_heartbeat.get(hb.machine_id)
+            if prev is None and len(self._last_heartbeat) \
+                    >= MAX_HEARTBEATS:
+                return False  # state-size guard, fail closed
             if prev is not None and hb.fence_token < prev.fence_token:
                 return False
             if self.arbiter is None:
@@ -1315,7 +1627,7 @@ class Keeper:
                     boots = new_retired.setdefault(hb.machine_id, [])
                     if prev.boot_id not in boots:
                         boots.append(prev.boot_id)
-                    new_retired[hb.machine_id] = boots[-16:]
+                    new_retired[hb.machine_id] = boots[-MAX_RETIRED_BOOTS:]
                 new_heartbeats[hb.machine_id] = hb
                 # Disk first, then commit memory (no tearing).  The
                 # payload keeps any unresolved pending intent.

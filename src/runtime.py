@@ -141,11 +141,14 @@ import contextlib
 import copy
 import fcntl
 import hashlib
+import http.client
+import ipaddress
 import json
 import logging
 import math
 import os
 import re
+import socket
 import sys
 import tempfile
 import threading
@@ -295,6 +298,19 @@ _STARTUP_SAMPLES_KEPT = 20
 # (not_ready_since), never at running_since: a machine that served
 # ready for hours does not "time out" on its first failed probe.
 _CANDIDATE_NOT_READY_GRACE_SECONDS = 30.0
+# Intermittent readiness must not evade the app-ready
+# timeout / candidate rollback forever (ready, fail, ready,
+# fail -- never continuously failing, never reliably
+# serving), but ONE ready probe after a single jitter is a
+# genuine recovery and clears the episode exactly as
+# before.  Compromise: recoveries are counted as flaps in a
+# window (duty-state not_ready_flap_since/not_ready_flaps,
+# handover candidate_* equivalents); at the threshold the
+# episode anchors at the window start and thereafter
+# clears only on SUSTAINED readiness (ready probes spanning
+# _READY_SUSTAINED_SECONDS with no failed probe between).
+_READY_SUSTAINED_SECONDS = 30.0
+_NOT_READY_FLAP_THRESHOLD = 3
 
 
 class _FenceLost(Exception):
@@ -468,6 +484,42 @@ def _is_placeholder_holder_id(holder_id: Any) -> bool:
         or _is_placeholder_secret(holder_id)
 
 
+_METADATA_IPS = frozenset({
+    "169.254.169.254", "169.254.170.2", "100.100.100.200",
+    "fd00:ec2::254", "fe80::a9fe:a9fe"})
+
+
+def _unusable_ip_literal(host: Any) -> bool:
+    """True for an IP-literal host that must never be an
+    outbound keeper/entry destination: cloud-metadata
+    addresses (incl. the CGNAT-spelled Alibaba one and
+    IPv4-mapped spellings), link-local, unspecified,
+    multicast and reserved space.  RFC1918 / ULA / CGNAT
+    (Tailscale-style) and loopback literals stay legal --
+    a duty machine / webhook on a private network is a
+    legitimate deployment; a metadata endpoint is not a
+    duty machine, and a bearer token must never be POSTed
+    to one because a config value was poisoned.  Hostnames
+    are not judged here (DNS is the resolver's business;
+    the allowlist/placeholder guards cover names)."""
+    if not isinstance(host, str):
+        return False
+    text = host.strip().strip("[]").lower()
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    if str(addr) in _METADATA_IPS or text in _METADATA_IPS:
+        return True
+    # is_reserved covers ::1 in ipaddress; loopback stays legal.
+    return bool(addr.is_link_local or addr.is_unspecified
+                or addr.is_multicast
+                or (addr.is_reserved and not addr.is_loopback))
+
+
 def _valid_https_url(url: Any) -> bool:
     """Strict https-URL acceptance, delegated to
     scheduler._validate_https_url so the口径 cannot drift:
@@ -490,7 +542,16 @@ def _valid_https_url(url: Any) -> bool:
         _validate_https_url(url, "url", allow_placeholder=False)
     except (ValueError, TypeError):
         return False
-    return True
+    # Defence in depth beyond the shared validator (which
+    # other layers share): a metadata / link-local /
+    # unspecified / multicast / reserved IP literal is
+    # never a sentinel or entry webhook (see
+    # _unusable_ip_literal).
+    try:
+        host = urllib.parse.urlsplit(url).hostname
+    except (ValueError, TypeError):
+        return False
+    return not _unusable_ip_literal(host)
 
 
 def _atomic_write_json_mode(path: Path, payload: Any, mode: int) -> None:
@@ -833,7 +894,8 @@ class KeeperRunner:
         # rename would let the next start proceed on empty
         # state).  Shadow only warns and stays read-only.
         (self._running_since, self._not_ready_since,
-         self._last_suspend_at,
+         self._last_suspend_at, self._ready_since,
+         self._not_ready_flap_since, self._not_ready_flaps,
          self._duty_state_error) = self._load_duty_state()
         if self._duty_state_error and self.execute_enabled:
             raise ValueError(self._duty_state_error)
@@ -961,11 +1023,11 @@ class KeeperRunner:
     def _duty_state_path(self) -> Path:
         return self.state_dir / "duty-state.json"
 
-    def _load_duty_state(self) -> tuple[dict[str, float],
-                                        dict[str, float],
-                                        dict[str, float],
-                                        Optional[str]]:
-        """(running_since, not_ready_since, last_suspend_at, error).
+    def _load_duty_state(self) -> tuple[dict, dict, dict, dict,
+                                        dict, dict, Optional[str]]:
+        """(running_since, not_ready_since, last_suspend_at,
+        ready_since, not_ready_flap_since, not_ready_flaps,
+        error).
 
         ``not_ready_since`` is the first observed app-ready failure
         of the current continuous failure streak (cleared by a ready
@@ -993,10 +1055,10 @@ class KeeperRunner:
         ``_loads_strict``)."""
         path = self._duty_state_path()
         if not path.exists():
-            return {}, {}, {}, None
+            return {}, {}, {}, {}, {}, {}, None
 
         def corrupt(reason: str):
-            return {}, {}, {}, (
+            return {}, {}, {}, {}, {}, {}, (
                 f"corrupt duty-state {path}: {reason}; refusing "
                 "to reset running_since/not_ready_since/"
                 "last_suspend_at to empty (that would restart "
@@ -1007,7 +1069,7 @@ class KeeperRunner:
         try:
             data = _loads_strict(_read_state_text(path))
         except FileNotFoundError:
-            return {}, {}, {}, None  # raced a removal: new deployment
+            return {}, {}, {}, {}, {}, {}, None  # raced removal: new deploy
         except (OSError, ValueError, RecursionError) as exc:
             return corrupt(str(exc))
         if not isinstance(data, dict):
@@ -1015,7 +1077,8 @@ class KeeperRunner:
 
         sections: dict[str, dict[str, float]] = {}
         for key in ("running_since", "not_ready_since",
-                    "last_suspend_at"):
+                    "last_suspend_at", "ready_since",
+                    "not_ready_flap_since", "not_ready_flaps"):
             raw = data.get(key)
             if raw is None and key not in data:
                 sections[key] = {}  # legacy file without the section
@@ -1028,6 +1091,15 @@ class KeeperRunner:
                         or mid != mid.strip():
                     return corrupt(
                         f"{key} has a bad machine id {mid!r}")
+                if key == "not_ready_flaps":
+                    if isinstance(value, bool) \
+                            or not isinstance(value, int) \
+                            or not 0 <= value <= 1000:
+                        return corrupt(
+                            f"{key}[{mid!r}] must be an integer "
+                            "in [0, 1000]")
+                    times[mid] = value
+                    continue
                 if not self._valid_epoch(value):
                     return corrupt(
                         f"{key}[{mid!r}] must be a finite "
@@ -1036,11 +1108,17 @@ class KeeperRunner:
             sections[key] = times
         return (sections["running_since"],
                 sections["not_ready_since"],
-                sections["last_suspend_at"], None)
+                sections["last_suspend_at"],
+                sections["ready_since"],
+                sections["not_ready_flap_since"],
+                sections["not_ready_flaps"], None)
 
     def _commit_duty_state(self, running_since: dict[str, float],
                            not_ready_since: dict[str, float],
-                           last_suspend_at: Optional[dict] = None) -> bool:
+                           last_suspend_at: Optional[dict] = None,
+                           ready_since: Optional[dict] = None,
+                           flap_since: Optional[dict] = None,
+                           flaps: Optional[dict] = None) -> bool:
         """Disk-first duty-state commit: a failed save leaves both
         memory and disk at the old records and the next tick
         retries, instead of acting on an unpersisted streak.
@@ -1055,22 +1133,38 @@ class KeeperRunner:
             return False
         if last_suspend_at is None:
             last_suspend_at = self._last_suspend_at
+        if ready_since is None:
+            ready_since = getattr(self, "_ready_since", {})
+        if flap_since is None:
+            flap_since = getattr(self, "_not_ready_flap_since", {})
+        if flaps is None:
+            flaps = getattr(self, "_not_ready_flaps", {})
         if running_since == self._running_since \
                 and not_ready_since == self._not_ready_since \
-                and last_suspend_at == self._last_suspend_at:
+                and last_suspend_at == self._last_suspend_at \
+                and ready_since == getattr(self, "_ready_since", {}) \
+                and flap_since == getattr(
+                    self, "_not_ready_flap_since", {}) \
+                and flaps == getattr(self, "_not_ready_flaps", {}):
             return True
         try:
             _atomic_write_json(
                 self._duty_state_path(),
                 {"running_since": running_since,
                  "not_ready_since": not_ready_since,
-                 "last_suspend_at": last_suspend_at})
+                 "last_suspend_at": last_suspend_at,
+                 "ready_since": ready_since,
+                 "not_ready_flap_since": flap_since,
+                 "not_ready_flaps": flaps})
         except OSError as exc:
             log.warning("duty-state persist failed: %s", exc)
             return False
         self._running_since = running_since
         self._not_ready_since = not_ready_since
         self._last_suspend_at = last_suspend_at
+        self._ready_since = ready_since
+        self._not_ready_flap_since = flap_since
+        self._not_ready_flaps = flaps
         return True
 
     def _record_suspends(self, entries: list[str], now: float) -> None:
@@ -1129,9 +1223,11 @@ class KeeperRunner:
         clamped = tuple(
             {mid: min(at, now) for mid, at in times.items()}
             for times in (self._running_since, self._not_ready_since,
-                          self._last_suspend_at))
+                          self._last_suspend_at, self._ready_since,
+                          self._not_ready_flap_since))
         if clamped == (self._running_since, self._not_ready_since,
-                       self._last_suspend_at):
+                       self._last_suspend_at, self._ready_since,
+                       self._not_ready_flap_since):
             return
         log.warning("duty-state timestamps in the future clamped "
                     "to now (clock skew?)")
@@ -1141,7 +1237,8 @@ class KeeperRunner:
             # Persist failed: memory still follows the clamp for
             # this tick's decisions; the next tick retries.
         (self._running_since, self._not_ready_since,
-         self._last_suspend_at) = clamped
+         self._last_suspend_at, self._ready_since,
+         self._not_ready_flap_since) = clamped
 
     def _update_running_since(self, states: dict, now: float) -> None:
         """Track first-observed-running per machine, persisted.
@@ -1157,13 +1254,21 @@ class KeeperRunner:
         self._clamp_duty_times(now, persist=False)
         updated = dict(self._running_since)
         not_ready = dict(self._not_ready_since)
+        ready_since = dict(self._ready_since)
+        flap_since = dict(self._not_ready_flap_since)
+        flaps = dict(self._not_ready_flaps)
         for mid, st in states.items():
             if st == "running" and mid not in updated:
                 updated[mid] = now
             elif st in ("suspended", "cooldown", "down"):
                 updated.pop(mid, None)
                 not_ready.pop(mid, None)
-        self._commit_duty_state(updated, not_ready)
+                ready_since.pop(mid, None)
+                flap_since.pop(mid, None)
+                flaps.pop(mid, None)
+        self._commit_duty_state(updated, not_ready,
+                                ready_since=ready_since,
+                                flap_since=flap_since, flaps=flaps)
 
     def _observe_readiness(self, states: dict, now: float,
                            machine_ids: Optional[list] = None) -> None:
@@ -1171,12 +1276,20 @@ class KeeperRunner:
 
         Handover mode only (the timeout consumer lives there), and
         only ever called by an executing fence-holding tick, so
-        shadow stays read-only.  A ready probe clears the streak; a
-        failed probe starts it if absent and otherwise leaves the
-        original start untouched -- the timeout is measured over
-        the CONTINUOUS failure, not from boot (running_since) and
-        not from the latest probe.  Unknown state leaves the streak
-        untouched (unknown is neither ready nor a failed probe).
+        shadow stays read-only.  A failed probe starts the
+        episode if absent and otherwise leaves the original
+        start untouched; a ready probe after a single jitter
+        clears it (genuine recovery), but recoveries are
+        counted as flaps in a window and at
+        _NOT_READY_FLAP_THRESHOLD the episode anchors at the
+        window start and clears only on SUSTAINED readiness
+        (_READY_SUSTAINED_SECONDS, ready_since persisted) --
+        intermittent ready/fail must not evade the app-ready
+        timeout forever.  The timeout is measured
+        over the episode, not from boot (running_since) and
+        not from the latest probe.  Unknown state leaves the
+        episode untouched (unknown is neither ready nor a
+        failed probe).
 
         A11: only probe-relevant machines (serving / duty /
         prewarm-window next / active-handover candidate / cover)
@@ -1189,20 +1302,79 @@ class KeeperRunner:
             return
         self._clamp_duty_times(now, persist=False)
         not_ready = dict(self._not_ready_since)
+        ready_since = dict(self._ready_since)
+        flap_since = dict(self._not_ready_flap_since)
+        flaps = dict(self._not_ready_flaps)
         for mid in (machine_ids if machine_ids is not None
                     else self.service_ids):
             state = states.get(mid)
             if state in ("suspended", "cooldown", "down"):
                 not_ready.pop(mid, None)
+                ready_since.pop(mid, None)
+                flap_since.pop(mid, None)
+                flaps.pop(mid, None)
             elif state == "running":
                 if not self._probe_allowed(mid, states):
                     not_ready.pop(mid, None)
+                    ready_since.pop(mid, None)
+                    flap_since.pop(mid, None)
+                    flaps.pop(mid, None)
                     continue
                 ready = self._ready_status(mid, states)
                 if ready is True:
-                    not_ready.pop(mid, None)
+                    if mid in not_ready:
+                        last_seen = self._probe_observed_at.get(mid)
+                        gap = last_seen is not None and \
+                            now - last_seen > max(
+                                2.0 * self.tick_seconds, 120.0)
+                        if flaps.get(mid, 0) >= \
+                                _NOT_READY_FLAP_THRESHOLD:
+                            # Anchored flapping episode: only
+                            # sustained readiness clears it.
+                            since_ready = ready_since.get(mid)
+                            if since_ready is not None and not gap \
+                                    and now - since_ready >= \
+                                    _READY_SUSTAINED_SECONDS:
+                                not_ready.pop(mid, None)
+                                ready_since.pop(mid, None)
+                                flap_since.pop(mid, None)
+                                flaps.pop(mid, None)
+                            elif since_ready is None or gap:
+                                ready_since[mid] = now
+                        else:
+                            # Recovery from a jitter / early
+                            # flap: count it in the window and
+                            # clear the episode as before.  At
+                            # the threshold, anchor the episode
+                            # at the window start instead.
+                            window = flap_since.get(
+                                mid, not_ready[mid])
+                            window_len = max(
+                                self.provider_specs[mid]
+                                .app_ready_timeout_seconds, 300.0)
+                            count = flaps.get(mid, 0)
+                            if now - window > window_len:
+                                window, count = not_ready[mid], 0
+                            count += 1
+                            flap_since[mid] = window
+                            flaps[mid] = count
+                            if count >= _NOT_READY_FLAP_THRESHOLD:
+                                not_ready[mid] = window
+                                ready_since[mid] = now
+                            else:
+                                not_ready.pop(mid, None)
+                                ready_since.pop(mid, None)
+                    else:
+                        ready_since.pop(mid, None)
+                        window = flap_since.get(mid)
+                        if window is not None and now - window > max(
+                                self.provider_specs[mid]
+                                .app_ready_timeout_seconds, 300.0):
+                            flap_since.pop(mid, None)
+                            flaps.pop(mid, None)
                     self._probe_observed_at[mid] = now
                 elif ready is False:
+                    ready_since.pop(mid, None)
                     last_seen = self._probe_observed_at.get(mid)
                     if mid in not_ready and last_seen is not None \
                             and now - last_seen > max(
@@ -1217,7 +1389,9 @@ class KeeperRunner:
                     else:
                         not_ready.setdefault(mid, now)
                     self._probe_observed_at[mid] = now
-        self._commit_duty_state(dict(self._running_since), not_ready)
+        self._commit_duty_state(dict(self._running_since), not_ready,
+                                ready_since=ready_since,
+                                flap_since=flap_since, flaps=flaps)
 
     def _entry_state_path(self) -> Path:
         return self.state_dir / "entry-state.json"
@@ -1682,7 +1856,7 @@ class KeeperRunner:
             key = done.get("key")
             if isinstance(key, list) and len(key) >= 5 \
                     and key[0] in self.service_ids \
-                    and key[3] == self._entry_dest_key(destination) \
+                    and key[3] == self._entry_dest_key(destination, name) \
                     and key[4] is True:
                 votes.add(key[0])
         return votes
@@ -2169,16 +2343,36 @@ class KeeperRunner:
             return last["to_id"]
         return base
 
-    def _serving_confirmed(self, serving_id: str, states: dict) -> bool:
+    def _serving_confirmed(self, serving_id: str, states: dict,
+                           now: Optional[float] = None) -> bool:
         """Serving machine confirmed for retire-suspend purposes:
         provider-running, and in handover mode app-ready verified
         (the same ready gate that switches entry).  Legacy mode
-        has no app-ready gate, so running is confirmed."""
+        has no app-ready gate, so running is confirmed.
+
+        A serving machine in an anchored flapping episode
+        (not_ready_since retained at the flap threshold) is NOT
+        confirmed by one ready probe: retire-suspending the old
+        machine on that probe, then watching serving fail again
+        next tick, is how oscillation drags the pair down.
+        Confirmation waits for sustained readiness; meanwhile
+        the old machine stays up (and the app-ready timeout
+        will fault-exit the flapping serving if it keeps
+        failing, so this cannot drag forever either)."""
         self._probe_serving = serving_id
         if states.get(serving_id) != "running":
             return False
-        return not self.handover_enabled or self._verified_ready(
-            serving_id, states)
+        if not self.handover_enabled:
+            return True
+        if not self._verified_ready(serving_id, states):
+            return False
+        if serving_id in self._not_ready_since and \
+                self._not_ready_flaps.get(serving_id, 0) >= \
+                _NOT_READY_FLAP_THRESHOLD:
+            since_ready = self._ready_since.get(serving_id)
+            return since_ready is not None and now is not None \
+                and now - since_ready >= _READY_SUSTAINED_SECONDS
+        return True
 
     def _entry_channel_destinations(
             self) -> Optional[list[tuple[str, str]]]:
@@ -2199,9 +2393,78 @@ class KeeperRunner:
         return channels
 
     @staticmethod
-    def _entry_dest_key(destination: str) -> str:
+    def _entry_dest_key(destination: str,
+                        channel: Optional[str] = None) -> str:
+        """Destination identity hash, over the NORMALISED
+        destination: equivalent spellings of one destination
+        dedupe / drain as one, and a retargeted symlink is a
+        different destination.
+
+        * webhook: scheme/host lower-cased, one trailing root
+          dot and the default port dropped, IPv6 compressed,
+          empty path read as ``/``, percent-hex upper-cased
+          with unreserved encodings decoded (``%7e`` == ``~``;
+          double-encoded ``%252e`` stays double-encoded --
+          one decode layer is the contract everywhere).
+          A trailing slash is NOT folded: ``/hook`` and
+          ``/hook/`` may be different routes.
+        * file: ``realpath`` -- ``./entry.json``,
+          ``dir/../entry.json`` and a symlinked parent name
+          one destination; retargeting the final symlink
+          changes the identity, so the drain gate re-pushes
+          instead of crediting the new target file with the
+          old one's switch.  (Inode is deliberately NOT part
+          of the identity: every push atomically replaces
+          the file, so its inode changes under a stable
+          destination.)
+        * callback: the constant ``"callback"``.
+
+        The hash input is the normalised destination string
+        itself, so an already-canonical destination hashes
+        exactly as before this normalisation existed."""
+        text = str(destination)
+        if channel == "callback" or text == "callback":
+            normalized = "callback"
+        elif channel == "webhook" or text[:8].lower() == "https://":
+            normalized = KeeperRunner._normalize_webhook_dest(text)
+        else:
+            normalized = os.path.realpath(text)
         return hashlib.sha256(
-            destination.encode("utf-8")).hexdigest()[:16]
+            normalized.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _normalize_webhook_dest(url: str) -> str:
+        try:
+            parts = urllib.parse.urlsplit(url)
+            host = parts.hostname
+            port = parts.port
+        except (ValueError, TypeError):
+            return url
+        if not host:
+            return url
+        host = host.lower()
+        if host.endswith("."):
+            host = host[:-1]
+        if ":" in host:
+            try:
+                host = "[" + ipaddress.IPv6Address(host).compressed + "]"
+            except ValueError:
+                host = "[" + host + "]"
+        if port == 443:
+            port = None
+        path = parts.path or "/"
+        unreserved = frozenset(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+            "0123456789-._~")
+
+        def _pct(match):
+            char = chr(int(match.group(1), 16))
+            return char if char in unreserved \
+                else "%" + match.group(1).upper()
+
+        path = re.sub(r"%([0-9a-fA-F]{2})", _pct, path)
+        return ("https://" + host
+                + (f":{port}" if port is not None else "") + path)
 
     def _entry_destination_hashes(self) -> dict[str, str]:
         """{channel: destination hash} for the currently
@@ -2215,7 +2478,7 @@ class KeeperRunner:
         channels = self._entry_channel_destinations()
         if not channels:
             return {}
-        return {name: self._entry_dest_key(destination)
+        return {name: self._entry_dest_key(destination, name)
                 for name, destination in channels}
 
     def _entry_destination_well_formed(self, name: str,
@@ -2261,7 +2524,7 @@ class KeeperRunner:
             recorded = hashes.get(name)
             if name == "callback" and recorded is None:
                 continue  # constant destination: legacy allowed
-            if recorded != self._entry_dest_key(destination):
+            if recorded != self._entry_dest_key(destination, name):
                 return False
         return True
 
@@ -2303,7 +2566,7 @@ class KeeperRunner:
             key = done.get("key")
             if not (isinstance(key, list) and len(key) >= 5
                     and key[0] == serving_id
-                    and key[3] == self._entry_dest_key(destination)
+                    and key[3] == self._entry_dest_key(destination, name)
                     and key[4] is True):
                 return None
             since = done.get("since", done.get("at"))
@@ -2466,7 +2729,8 @@ class KeeperRunner:
         "created_at", "updated_at", "phase_entered_at",
         "resume_started_at", "provider_ready_at", "app_ready_at",
         "switch_started_at", "verified_at", "suspend_started_at",
-        "candidate_not_ready_since", "finished_at",
+        "candidate_not_ready_since", "candidate_ready_since",
+        "candidate_flap_since", "finished_at",
         "entry_rollback_resolved_at")
     _HANDOVER_BOOL_FIELDS = (
         "entry_switched", "entry_rolled_back", "node_fault",
@@ -2482,6 +2746,7 @@ class KeeperRunner:
         "entry_channels", "entry_destinations", "entry_failed_tos",
         "entry_rollback_inherited_from",
         "entry_rollback_resolved_to", "cover_after", "history",
+        "candidate_not_ready_flaps", "last_confirmed_healthy_id",
     ) + _HANDOVER_TIME_FIELDS + _HANDOVER_BOOL_FIELDS
 
     @staticmethod
@@ -2537,6 +2802,16 @@ class KeeperRunner:
         if shift is not None and (isinstance(shift, bool)
                                   or not isinstance(shift, int)):
             return bad("shift_index must be an integer")
+        flaps = record.get("candidate_not_ready_flaps")
+        if flaps is not None and (isinstance(flaps, bool)
+                                  or not isinstance(flaps, int)
+                                  or not 0 <= flaps <= 1000):
+            return bad("candidate_not_ready_flaps must be an "
+                       "integer in [0, 1000]")
+        anchor = record.get("last_confirmed_healthy_id")
+        if anchor is not None and anchor not in self.service_ids:
+            return bad("last_confirmed_healthy_id must be a "
+                       "service machine or null")
         for field in self._HANDOVER_BOOL_FIELDS:
             if field in record and not isinstance(record[field], bool):
                 return bad(f"{field} must be true/false")
@@ -2882,12 +3157,18 @@ class KeeperRunner:
     @classmethod
     def _rollback_parties(cls, record: Any) -> set:
         """Machines whose actual serving can resolve this record's
-        entry rollback: its own from/to plus any inherited
-        obligation's parties."""
+        entry rollback: its own from/to, the last-confirmed-
+        healthy anchor recorded at creation, plus any inherited
+        obligation's parties.  The anchor matters when serving
+        at creation was inferred (cover/evidence) rather than
+        the nominal from: rollback protection/resolution must
+        recognise the machine that was actually healthy, not
+        only the two named parties."""
         if not isinstance(record, dict):
             return set()
         parties = {m for m in (record.get("from_id"),
-                               record.get("to_id"))
+                               record.get("to_id"),
+                               record.get("last_confirmed_healthy_id"))
                    if isinstance(m, str)}
         inherited = cls._inherited_rollback(record)
         if inherited is not None:
@@ -3265,6 +3546,7 @@ class KeeperRunner:
         self._entry_last_at = max(self._entry_last_at, entry_at)
         self._entry_at_error = entry_at_error
         (running_since, not_ready_since, last_suspend_at,
+         ready_since, flap_since, flaps,
          duty_error) = self._load_duty_state()
         if duty_error:
             # Corrupted mid-run (or restored corrupt): execute
@@ -3280,8 +3562,11 @@ class KeeperRunner:
         else:
             self._duty_state_error = None
             (self._running_since, self._not_ready_since,
-             self._last_suspend_at) = (
-                running_since, not_ready_since, last_suspend_at)
+             self._last_suspend_at, self._ready_since,
+             self._not_ready_flap_since,
+             self._not_ready_flaps) = (
+                running_since, not_ready_since, last_suspend_at,
+                ready_since, flap_since, flaps)
         self._derive_terminal_side_effects(persist=persist)
 
     def _load_startup_samples(self) -> dict[str, list[float]]:
@@ -3289,8 +3574,13 @@ class KeeperRunner:
             data = _loads_strict(_read_state_text(self._startup_stats_path()))
             raw = data.get("samples") if isinstance(data, dict) else None
             if isinstance(raw, dict):
+                # Same (0, 7200] bound _record_startup_sample
+                # enforces: a hand-edited/restored file must not
+                # inject a 1e308 "sample" the recorder itself
+                # would never write.
                 return {str(k): [float(v) for v in vals
-                                 if _is_finite_number(v) and v > 0][
+                                 if _is_finite_number(v)
+                                 and 0 < v <= 7200][
                                      -_STARTUP_SAMPLES_KEPT:]
                         for k, vals in raw.items()
                         if isinstance(vals, list)}
@@ -3322,8 +3612,18 @@ class KeeperRunner:
         samples = sorted(self._startup_samples.get(machine_id) or [])
         if not samples:
             return self.prewarm_minutes
-        p95 = samples[min(len(samples) - 1,
-                          math.ceil(0.95 * len(samples)) - 1)]
+        # Interpolated p95 (linear, rank 0.95*(n-1)): the old
+        # nearest-rank index ceil(0.95n)-1 is the MAXIMUM for
+        # n<=20, so one outlier startup (kept for 20 handovers)
+        # pinned prewarm at the eff/2 cap long after the cloud
+        # recovered.  Interpolation keeps a single sample exact
+        # (n=1: p95 is the sample) while one outlier among many
+        # only widens the window proportionally.
+        rank = 0.95 * (len(samples) - 1)
+        low = int(rank)
+        high = min(low + 1, len(samples) - 1)
+        p95 = samples[low] + (samples[high] - samples[low]) \
+            * (rank - low)
         widened = (p95 + self.startup_margin_seconds) / 60.0
         return max(self.prewarm_minutes, min(widened, self.eff / 2.0))
 
@@ -3807,10 +4107,27 @@ class KeeperRunner:
                                                states, now)
                 if candidate is None:
                     return events
+                # Rollback anchor: the machine last CONFIRMED
+                # healthy at creation -- serving itself when
+                # verified, else a verified entry-evidence vote
+                # or duty machine (never the candidate), else
+                # serving as the nominal fallback.  Recorded so
+                # the rollback chain stays anchored to a real
+                # healthy machine even when from_id was only
+                # inferred serving.
+                anchor = serving_id
+                if not self._verified_ready(serving_id, states):
+                    for _cand in (self._entry_evidence_vote(
+                            slot.duty_id), slot.duty_id):
+                        if _cand and _cand != candidate and \
+                                self._verified_ready(_cand, states):
+                            anchor = _cand
+                            break
                 record = {
                     "id": f"handover-{slot.shift_index}-{serving_id}-"
                           f"{candidate}-{int(now)}",
                     "from_id": serving_id, "to_id": candidate,
+                    "last_confirmed_healthy_id": anchor,
                     "phase": "PREPARE", "shift_index": slot.shift_index,
                     "created_at": now, "updated_at": now,
                     "phase_entered_at": now,
@@ -3888,6 +4205,25 @@ class KeeperRunner:
                     + 2 * self.handover_entry_timeout_seconds \
                     + self.handover_drain_seconds \
                     + from_spec.ready_timeout_seconds
+                # HARD deadline: even the exemptions below
+                # (verified candidate, grace-pending candidate,
+                # entry drain re-push) end here.  Without it an
+                # oscillating candidate (ready/fail alternating,
+                # never continuously failing for the grace) or a
+                # permanently failing drain-gate push hangs the
+                # state machine forever -- and an active handover
+                # blocks fallback cover wake, so the old machine
+                # rides into its run cap with no alternative.
+                # Verified-and-draining normally finishes far
+                # inside this; a keeper outage spanning overall
+                # still completes (gate passage / sustained
+                # readiness are checked before this clock in
+                # their phases, and hard adds a full entry
+                # timeout + drain on top of overall).
+                hard_deadline = overall_deadline \
+                    + self.handover_entry_timeout_seconds \
+                    + self.handover_drain_seconds
+                gate_push_failed = False
 
                 def fail(reason: str, *, node_fault: bool) -> None:
                     self._handover_fail(
@@ -3902,11 +4238,15 @@ class KeeperRunner:
                     rollback; unknown waits for the phase deadline;
                     running-but-not-ready must fail continuously for
                     the grace window (first failure persisted in the
-                    record, cleared by any ready probe) before it
-                    rolls back and fault-exits -- one probe jitter
-                    neither kills the handover nor excludes it, and
-                    while pending the old machine is not suspended
-                    and entry is not switched to the candidate."""
+                    record) before it rolls back and fault-exits --
+                    one probe jitter neither kills the handover nor
+                    excludes it, and while pending the old machine
+                    is not suspended and entry is not switched to
+                    the candidate.  Recoveries count as flaps; at
+                    _NOT_READY_FLAP_THRESHOLD the episode anchors
+                    at the flap-window start and only sustained
+                    readiness clears it, so ready/fail oscillation
+                    cannot reset the grace forever."""
                     nonlocal record
                     if to_state in ("cooldown", "down", "suspended"):
                         return (f"candidate became {to_state} in {phase}",
@@ -3914,12 +4254,54 @@ class KeeperRunner:
                     if to_state != "running":
                         return None, False
                     if self._verified_ready(to_id, states):
-                        if record.get("candidate_not_ready_since") \
-                                is not None:
+                        since = record.get("candidate_not_ready_since")
+                        if since is None:
+                            return None, False
+                        flaps = record.get(
+                            "candidate_not_ready_flaps") or 0
+                        if flaps >= _NOT_READY_FLAP_THRESHOLD:
+                            ready_since = record.get(
+                                "candidate_ready_since")
+                            if self._valid_epoch(ready_since) \
+                                    and now - float(ready_since) \
+                                    >= _READY_SUSTAINED_SECONDS:
+                                record = self._handover_update(
+                                    record, now,
+                                    candidate_not_ready_since=None,
+                                    candidate_ready_since=None,
+                                    candidate_flap_since=None,
+                                    candidate_not_ready_flaps=None)
+                                return None, False
+                            if ready_since is None:
+                                record = self._handover_update(
+                                    record, now,
+                                    candidate_ready_since=now)
+                            return None, True
+                        window = record.get("candidate_flap_since")
+                        if not self._valid_epoch(window) \
+                                or now - float(window) > max(
+                                    spec.app_ready_timeout_seconds,
+                                    300.0):
+                            window, flaps = since, 0
+                        flaps += 1
+                        if flaps >= _NOT_READY_FLAP_THRESHOLD:
                             record = self._handover_update(
                                 record, now,
-                                candidate_not_ready_since=None)
+                                candidate_not_ready_since=window,
+                                candidate_flap_since=window,
+                                candidate_not_ready_flaps=flaps,
+                                candidate_ready_since=now)
+                            return None, True
+                        record = self._handover_update(
+                            record, now,
+                            candidate_not_ready_since=None,
+                            candidate_flap_since=window,
+                            candidate_not_ready_flaps=flaps,
+                            candidate_ready_since=None)
                         return None, False
+                    if record.get("candidate_ready_since") is not None:
+                        record = self._handover_update(
+                            record, now, candidate_ready_since=None)
                     since = record.get("candidate_not_ready_since")
                     if self._valid_epoch(since) and since <= now:
                         if now - float(since) >= \
@@ -3956,7 +4338,7 @@ class KeeperRunner:
                     an entry-layer outage into a terminal FAILED
                     while traffic may still be on the old machine
                     at the new destination."""
-                    nonlocal record
+                    nonlocal record, gate_push_failed
                     age = self._entry_switch_age_minutes(to_id, now)
                     if age is None:
                         # Snapshot destination identity BEFORE the
@@ -3980,6 +4362,18 @@ class KeeperRunner:
                                 from_id, to_id, channels, phase)
                             events.append(
                                 f"handover:entry_drain_wait:{to_id}")
+                            # Hard-deadline terminal only when
+                            # the SAME destinations keep failing.
+                            # A channel added / destination
+                            # changed mid-drain is deliberately
+                            # non-terminal however old: the new
+                            # destination may still route to the
+                            # old machine, and failing the
+                            # handover cannot fix an entry-layer
+                            # outage -- recovery re-pushes and
+                            # re-drains (existing contract).
+                            gate_push_failed = record.get(
+                                "entry_destinations") == dest_hashes
                             return False
                         fields: dict[str, Any] = {
                             "entry_channels": channels,
@@ -3997,6 +4391,8 @@ class KeeperRunner:
                             # bookkeeping did not land (or the
                             # destination changed mid-push): no
                             # drain clock yet, retry next tick.
+                            gate_push_failed = record.get(
+                                "entry_destinations") == dest_hashes
                             return False
                     if age * 60.0 < self.handover_drain_seconds:
                         log.info(
@@ -4163,6 +4559,18 @@ class KeeperRunner:
                              node_fault=True)
                         break
                     if grace_pending:
+                        if now > hard_deadline or (
+                                now > overall_deadline
+                                and not verified_exempt):
+                            # Oscillating / never-sustained
+                            # candidate past the hard clock:
+                            # roll back and fault-exit it so an
+                            # alternative can be tried; the old
+                            # machine was never suspended.
+                            fail(f"candidate not reliably app-ready "
+                                 f"in {phase} past handover hard "
+                                 f"deadline; entry rolled back, "
+                                 f"old kept", node_fault=True)
                         break  # re-probe next tick; touch nothing
                     if to_state != "running":
                         # Unknown candidate: never suspend the old
@@ -4182,6 +4590,21 @@ class KeeperRunner:
                         # the handover record is.  Gate passage is
                         # itself verified entry evidence.
                         if not entry_drain_gate():
+                            if gate_push_failed \
+                                    and now > hard_deadline:
+                                # Entry push to the current
+                                # destinations has failed past
+                                # the hard clock: terminal FAILED
+                                # (not a node fault -- the entry
+                                # layer is failing), old machine
+                                # unsuspended, rollback obligation
+                                # retained, state machine released
+                                # so cover/alternative logic can
+                                # act instead of hanging forever.
+                                fail(f"entry drain push failed in "
+                                     f"{phase} past handover hard "
+                                     f"deadline; old kept",
+                                     node_fault=False)
                             break
                         verified_exempt = True
                     if now > overall_deadline and not verified_exempt:
@@ -4537,7 +4960,8 @@ class KeeperRunner:
             <= self.prewarm_minutes + 1.0
         serving = self._true_serving(slot, states, [], now,
                                       persist=False)
-        serving_confirmed = self._serving_confirmed(serving, states)
+        serving_confirmed = self._serving_confirmed(
+            serving, states, now)
         switch_age = self._serving_switch_age_minutes(
             slot, serving, states, now)
         drain_ok = (switch_age is not None
@@ -5179,7 +5603,7 @@ class KeeperRunner:
             pad_minutes=self.pad_minutes,
             serving_id=pre_serving,
             serving_confirmed=self._serving_confirmed(
-                pre_serving, states),
+                pre_serving, states, now),
             minutes_since_serving_switch=(
                 self._serving_switch_age_minutes(
                     slot, pre_serving, states, now)),
@@ -5276,7 +5700,7 @@ class KeeperRunner:
                 self._update_running_since(states, now)
             if self._fence_still_ours(token):
                 try:
-                    self._send_heartbeat(slot, token, states, serving_id)
+                    self._send_heartbeat(slot, token, states, serving_id, now)
                 except Exception:
                     log.exception("heartbeat failed; entry push continues")
             else:
@@ -5317,7 +5741,8 @@ class KeeperRunner:
         return result
 
     def _send_heartbeat(self, slot: RotationSlot, token: int,
-                        states: dict, serving_id: str) -> None:
+                        states: dict, serving_id: str,
+                        now: Optional[float] = None) -> None:
         sentinel = self.cfg.get("sentinel")
         if sentinel is None:
             return
@@ -5372,6 +5797,12 @@ class KeeperRunner:
         if serving_state == "running" and resumed is not None:
             # Epoch SECONDS (sentinel contract); the persisted
             # first-running time, never refreshed per tick.
+            # Clamped to the tick clock: a wall-clock step
+            # backwards inside the tick must not emit a future
+            # resumed-at (the sentinel clamps too, but the
+            # sender should not rely on the receiver).
+            if now is not None:
+                resumed = min(resumed, now)
             body["dutyResumedAt"] = int(resumed)
         try:
             status = self.heartbeat_post(
@@ -5463,7 +5894,7 @@ class KeeperRunner:
         pending: list[tuple[str, str, Callable[[dict], bool],
                             list, Optional[dict]]] = []
         for name, destination, push in channels:
-            dest_key = self._entry_dest_key(destination)
+            dest_key = self._entry_dest_key(destination, name)
             key = [serving_id, token, slot.shift_index, dest_key,
                    ready_value]
             done = updated_done.get(name)
@@ -5664,8 +6095,26 @@ class KeeperRunner:
             ticks += 1
             if max_ticks is not None and ticks >= max_ticks:
                 break
-            sleep(max(0.0, interval_seconds - (self.monotonic() - started)))
+            # Clamp elapsed into [0, interval]: a monotonic
+            # source that steps backwards (injected clock, VM
+            # time weirdness) must not turn one sleep into
+            # interval+skew and stall the keeper; a tick that
+            # overran sleeps 0 and the next runs immediately
+            # (no burst catch-up).
+            elapsed = min(max(self.monotonic() - started, 0.0),
+                          interval_seconds)
+            sleep(interval_seconds - elapsed)
         return ticks
+
+
+# Bounded watchdog workers for _http_post_json: a peer that
+# drips headers (or a DNS lookup that hangs) leaves its daemon
+# thread alive past the caller deadline; without a cap, every
+# tick spawns another and threads/connections pile up for as
+# long as the peer keeps dripping.  The slot is released only
+# when the worker actually finishes, never by the caller
+# timing out.
+_HTTP_POST_WORKERS = threading.BoundedSemaphore(8)
 
 
 def _http_post_json(url: str, body: dict, bearer: str, *,
@@ -5707,7 +6156,12 @@ def _http_post_json(url: str, body: dict, bearer: str, *,
         raise ValueError("timeout_seconds must be in (0, 3600]")
     url = "https://" + url[8:]
     value = f"Bearer {bearer}" if header_value is None else header_value
-    headers = {"Content-Type": "application/json"}
+    # identity only: the body is drained-and-discarded under a
+    # byte cap and never decompressed, so a gzip body is just
+    # capped bytes -- say so explicitly instead of letting a
+    # peer choose an encoding nobody asked for.
+    headers = {"Content-Type": "application/json",
+               "Accept-Encoding": "identity"}
     if value:
         headers[header_name] = value
     req = urllib.request.Request(
@@ -5718,10 +6172,46 @@ def _http_post_json(url: str, body: dict, bearer: str, *,
         def redirect_request(self, *a, **k):
             return None
 
-    opener = urllib.request.build_opener(
-        _NoRedirect, urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + float(timeout_seconds)
-    holder: dict[str, Any] = {}
+    holder: dict[str, Any] = {"sockets": []}
+
+    class _Conn(http.client.HTTPSConnection):
+        # Register the raw socket BEFORE the TLS handshake and
+        # the wrapped socket after it, so the caller can shut
+        # the connection down at the deadline even while the
+        # worker is still inside opener.open() waiting for
+        # response headers (the old code had no response object
+        # to close then, and each dripped byte reset the socket
+        # timeout, pinning the abandoned thread indefinitely).
+        def connect(self):
+            self.sock = socket.create_connection(
+                (self.host, self.port), self.timeout,
+                self.source_address)
+            holder["sockets"].append(self.sock)
+            if self._tunnel_host:
+                self._tunnel()
+                server_hostname = self._tunnel_host
+            else:
+                server_hostname = self.host
+            self.sock = self._context.wrap_socket(
+                self.sock, server_hostname=server_hostname)
+            holder["sockets"].append(self.sock)
+            if time.monotonic() >= deadline:
+                try:
+                    self.sock.shutdown(2)
+                except Exception:
+                    pass
+                self.sock.close()
+                raise TimeoutError(
+                    "POST connect/TLS exceeded the total "
+                    f"{timeout_seconds:g}s deadline")
+
+    class _Https(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(_Conn, req, context=self._context)
+
+    opener = urllib.request.build_opener(
+        _NoRedirect, urllib.request.ProxyHandler({}), _Https())
 
     def _post() -> int:
         with opener.open(req, timeout=float(timeout_seconds)) as resp:
@@ -5762,18 +6252,40 @@ def _http_post_json(url: str, body: dict, bearer: str, *,
             holder["value"] = _post()
         except BaseException as exc:  # re-raised in the caller
             holder["error"] = exc
+        finally:
+            _HTTP_POST_WORKERS.release()
 
+    if not _HTTP_POST_WORKERS.acquire(blocking=False):
+        raise TimeoutError(
+            "POST not started: too many in-flight watchdog "
+            "workers (slow-drip peers?); outcome unknown")
     thread = threading.Thread(target=_run, daemon=True,
                               name="http-post-deadline-watchdog")
-    thread.start()
+    try:
+        thread.start()
+    except BaseException:
+        _HTTP_POST_WORKERS.release()
+        raise
     thread.join(max(0.0, deadline - time.monotonic()))
     if thread.is_alive():
         # Slow drip past the total deadline: free the tick now
-        # and shut the response socket down best-effort so the
-        # abandoned daemon thread unblocks instead of lingering
-        # on the dripping peer.  (No response yet -- still in
-        # connect/TLS/headers -- there is nothing to close; the
-        # daemon is simply abandoned, its result discarded.)
+        # and shut every registered socket down best-effort so
+        # the abandoned daemon thread unblocks instead of
+        # lingering on the dripping peer -- including when it
+        # is still inside opener.open() (headers dripping, no
+        # response object yet), which is exactly the case the
+        # socket registration above exists for.  Only a hang
+        # before connect (DNS) has no socket; the worker cap
+        # bounds those threads.
+        for sock in list(holder.get("sockets") or []):
+            try:
+                sock.shutdown(2)  # SHUT_RDWR
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
         resp = holder.get("resp")
         if resp is not None:
             try:

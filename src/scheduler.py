@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import glob as _glob
 import difflib
 import fcntl
 import hmac
@@ -44,6 +45,7 @@ import threading
 import tempfile
 import time
 import uuid
+import warnings
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,6 +59,7 @@ __all__ = [
     "eff_duty_minutes",
     "rotation_feasibility",
     "safe_window_minutes",
+    "coordinator_deploy_window",
     "should_pad_handover",
     "may_touch",
     "refresh_plan",
@@ -66,6 +69,8 @@ __all__ = [
     "PENDING_QUEUE_MAX_PAYLOAD_DEPTH",
     "PENDING_QUEUE_MAX_PAYLOAD_EXPANDED_SIZE",
     "PENDING_QUEUE_MAX_PAYLOAD_INT_DIGITS",
+    "PENDING_QUEUE_MAX_ITEMS",
+    "PENDING_QUEUE_MAX_CORRUPT_FILES",
     "MAX_STATE_FILE_BYTES",
     "PENDING_QUEUE_MAX_FILE_BYTES",
     "MAX_TIMING_MINUTES",
@@ -147,8 +152,28 @@ def _file_lock(path: Path, timeout_seconds: float = 10.0):
     """
     if not _is_finite_number(timeout_seconds) or timeout_seconds < 0:
         raise ValueError("timeout_seconds must be a finite number >= 0")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    # Resolve aliases first: ``link/state.json`` and
+    # ``real/state.json`` are one state file and must share ONE
+    # lockfile, or two processes serialise on different locks and
+    # race the same file.  The lockfile itself is opened
+    # O_NOFOLLOW: a planted ``state.json.lock`` symlink must not
+    # redirect the flock (or the fchmod below) onto an unrelated
+    # file -- that fails closed instead.
+    resolved = Path(path).resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(resolved) + ".lock",
+                 os.O_CREAT | os.O_RDWR
+                 | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        # A pre-existing lockfile may carry wider permissions
+        # from an older/umask-created deployment; tighten it.
+        # Best-effort: a lockfile owned by another user still
+        # flocks correctly, and refusing would break a shared
+        # state directory that otherwise works.
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
     deadline = time.monotonic() + float(timeout_seconds)
     try:
         while True:
@@ -802,7 +827,10 @@ def _same_file_alias(a, b) -> bool:
     if os.path.realpath(a) == os.path.realpath(b):
         return True
     try:
-        sta, stb = os.lstat(a), os.lstat(b)
+        # stat, NOT lstat: a symlink to a file and a hardlink to
+        # that same file name one inode, but lstat reports the
+        # symlink's own inode and the alias slips through.
+        sta, stb = os.stat(a), os.stat(b)
     except OSError:
         return False
     return (sta.st_dev, sta.st_ino) == (stb.st_dev, stb.st_ino)
@@ -1009,6 +1037,25 @@ def load_config(path: str | Path, *, allow_placeholders: bool = False) -> dict[s
     keeper = data.get("keeper") or {}
     if keeper.get("fail_closed", True) is not True:
         raise ValueError("keeper.fail_closed must stay true")
+    if "holder_id" in keeper and (
+            not isinstance(keeper["holder_id"], str)
+            or (keeper["holder_id"]
+                and keeper["holder_id"] != keeper["holder_id"].strip())
+            or len(keeper["holder_id"]) > 256):
+        # The holder id is the fencing identity: "" is the
+        # documented unset spelling, but a non-string / padded
+        # value loading cleanly here only fails (or worse,
+        # silently differs) at the keeper boundary.
+        raise ValueError(
+            "keeper.holder_id must be a trimmed string "
+            "of at most 256 chars (\"\" = unset)")
+    for machine in canonical_machines:
+        provider = machine.get("provider")
+        if isinstance(provider, dict) and "type" in provider \
+                and provider["type"] not in _CONFIG_PROVIDER_TYPES:
+            raise ValueError(
+                f"machine {machine['id']!r} provider.type must be "
+                "instabox or generic_http")
     out = dict(data)
     out["machines"] = canonical_machines
     if "run_cap_tiers" in data and "cooldown_tiers" in data:
@@ -1197,9 +1244,22 @@ def load_config(path: str | Path, *, allow_placeholders: bool = False) -> dict[s
 # ---------------------------------------------------------------------------
 
 def _check_ids(machine_ids: Sequence[str]) -> list[str]:
+    if isinstance(machine_ids, (str, bytes)) \
+            or not isinstance(machine_ids, Sequence):
+        # A bare string would otherwise split into one-letter
+        # "machine ids" and silently schedule a phantom fleet.
+        raise ValueError("machine_ids must be a sequence of ids")
     ids = list(machine_ids)
     if len(ids) < 2:
         raise ValueError("need at least 2 machines for anti-cooldown rotation")
+    if len(ids) > MAX_FLEET_MACHINES:
+        raise ValueError(
+            f"machine_ids must list at most {MAX_FLEET_MACHINES} machines")
+    if any(not isinstance(mid, str) or not mid.strip()
+           or mid != mid.strip() or len(mid) > 128 for mid in ids):
+        raise ValueError(
+            "machine ids must be non-empty trimmed strings "
+            "of at most 128 chars")
     if len(set(ids)) != len(ids):
         raise ValueError("machine ids must be unique")
     return ids
@@ -1215,9 +1275,8 @@ def phase_offsets(machine_ids: Sequence[str], shift_minutes: float) -> dict[str,
     definition was metadata inconsistent with the rotation table.)
     """
     ids = _check_ids(machine_ids)
-    shift = _finite(shift_minutes, "shift_minutes")
-    if shift <= 0:
-        raise ValueError("shift_minutes must be positive")
+    shift = _bounded_minutes(
+        shift_minutes, "shift_minutes", lo=0, lo_open=True)
     return {mid: i * shift for i, mid in enumerate(ids)}
 
 
@@ -1233,16 +1292,25 @@ def generate_rotation(
     ``[start, end)`` window in minutes relative to an arbitrary origin.
     """
     ids = _check_ids(machine_ids)
-    shift_minutes = _finite(shift_minutes, "shift_minutes")
-    start_offset_minutes = _finite(start_offset_minutes, "start_offset_minutes")
-    if shift_minutes <= 0:
-        raise ValueError("shift_minutes must be positive")
+    shift_minutes = _bounded_minutes(
+        shift_minutes, "shift_minutes", lo=0, lo_open=True)
+    start_offset_minutes = _finite(
+        start_offset_minutes, "start_offset_minutes")
+    if abs(start_offset_minutes) > 1e15:
+        raise ValueError(
+            "start_offset_minutes is implausibly large")
     rounds = _pos_int(rounds, "rounds")
+    if rounds * len(ids) > 100_000:
+        # An unbounded table is a memory blow-up, not a plan.
+        raise ValueError(
+            "rotation table would exceed 100000 entries; "
+            "reduce rounds or fleet size")
     offsets = phase_offsets(ids, shift_minutes)
     table: list[dict[str, Any]] = []
     index = 0
     for _ in range(rounds):
-        for mid in ids:
+        for pos, mid in enumerate(ids):
+            standby = ids[(pos + 1) % len(ids)]
             start = start_offset_minutes + index * shift_minutes
             table.append(
                 {
@@ -1251,10 +1319,10 @@ def generate_rotation(
                     "phase_offset_minutes": offsets[mid],
                     "start_minutes": start,
                     "end_minutes": start + shift_minutes,
-                    "standby": ids[(ids.index(mid) + 1) % len(ids)],
-                    "resting": [m for m in ids if m not in (mid, ids[(ids.index(mid) + 1) % len(ids)])]
-                    if len(ids) > 2
-                    else [],
+                    "standby": standby,
+                    "resting": [m for m in ids
+                                if m not in (mid, standby)]
+                    if len(ids) > 2 else [],
                 }
             )
             index += 1
@@ -1283,10 +1351,14 @@ def generate_pool_rotation(
         raise ValueError("standby_count must leave at least one machine fully resting")
     base = generate_rotation(ids, shift_minutes, rounds=rounds)
     for entry in base:
-        duty_pos = ids.index(entry["duty"])
-        standby = [ids[(duty_pos + 1 + k) % len(ids)] for k in range(standby_count)]
+        duty_pos = entry["index"] % len(ids)
+        standby = [ids[(duty_pos + 1 + k) % len(ids)]
+                   for k in range(standby_count)]
+        standby_set = set(standby)
         entry["standby"] = standby
-        entry["resting"] = [m for m in ids if m != entry["duty"] and m not in standby]
+        entry["resting"] = [m for m in ids
+                            if m != entry["duty"]
+                            and m not in standby_set]
     return base
 
 
@@ -1414,6 +1486,20 @@ def rotation_feasibility(
     }
 
 
+def _state_age_ok(state_age_seconds, max_state_age_seconds) -> bool:
+    """TOCTOU guard for snapshot-based gates: a state observed
+    long ago must not authorise touching a machine now (it may
+    have suspended/cooled since).  ``None`` age keeps the legacy
+    contract -- the caller owns freshness -- but a supplied age
+    is judged strictly: finite, non-negative, within the TTL."""
+    if state_age_seconds is None:
+        return True
+    return (_is_finite_number(state_age_seconds)
+            and _is_finite_number(max_state_age_seconds)
+            and 0 <= state_age_seconds <= max_state_age_seconds
+            and max_state_age_seconds > 0)
+
+
 def safe_window_minutes(shift_minutes: float, pad_minutes: float = 45.0) -> float:
     """Middle-of-shift window where a coordinator may safely do heavy
     work (refreshes, backups): ``shift - 2 * pad``.
@@ -1422,9 +1508,11 @@ def safe_window_minutes(shift_minutes: float, pad_minutes: float = 45.0) -> floa
     45-minute guard on each side leaves only 90 safe minutes, which
     conflicts with hourly jobs -- hence refresh delegation below.
     """
-    if _finite(pad_minutes, "pad_minutes") < 0:
-        raise ValueError("pad_minutes must be >= 0")
-    return max(0.0, _finite(shift_minutes, "shift_minutes") - 2.0 * float(pad_minutes))
+    shift = _bounded_minutes(
+        shift_minutes, "shift_minutes", lo=0, lo_open=False)
+    pad = _bounded_minutes(
+        pad_minutes, "pad_minutes", lo=0, lo_open=False)
+    return max(0.0, shift - 2.0 * pad)
 
 
 def coordinator_deploy_window(
@@ -1434,6 +1522,8 @@ def coordinator_deploy_window(
     guard_minutes: float = 45.0,
     coordinator_state: Optional[str] = None,
     api_ok: bool = True,
+    state_age_seconds: Optional[float] = None,
+    max_state_age_seconds: float = 300.0,
 ) -> bool:
     """Whether pending work for the coordinator machine may be applied now.
 
@@ -1451,13 +1541,17 @@ def coordinator_deploy_window(
     """
     if api_ok is not True:
         return False
+    if not _state_age_ok(state_age_seconds, max_state_age_seconds):
+        return False
     try:
         minutes_into_shift = _finite(minutes_into_shift, "minutes_into_shift")
-        eff_duty = _finite(eff_duty, "eff_duty")
-        guard_minutes = _finite(guard_minutes, "guard_minutes")
+        eff_duty = _bounded_minutes(
+            eff_duty, "eff_duty", lo=0, lo_open=True)
+        guard_minutes = _bounded_minutes(
+            guard_minutes, "guard_minutes", lo=0, lo_open=False)
     except ValueError:
         return False
-    if guard_minutes < 0 or coordinator_state not in ("running", "suspended"):
+    if coordinator_state not in ("running", "suspended"):
         return False
     if eff_duty <= 2.0 * guard_minutes:
         return False
@@ -1476,12 +1570,15 @@ def should_pad_handover(
     monotone in run_minutes instead of trivially true for negatives.
     """
     run_minutes = _finite(run_minutes, "run_minutes")
-    pad_minutes = _finite(pad_minutes, "pad_minutes")
-    run_cap_minutes = _finite(run_cap_minutes, "run_cap_minutes")
-    if pad_minutes < 0 or run_cap_minutes <= 0:
-        # A negative pad pushes the threshold past the cap itself --
-        # the exact collision this function exists to prevent.
-        raise ValueError("pad_minutes >= 0 and run_cap_minutes > 0 required")
+    # A negative pad pushes the threshold past the cap itself --
+    # the exact collision this function exists to prevent; a
+    # giant cap/pad is a typo that would disable PAD for
+    # geological time.  run_minutes itself stays unbounded: an
+    # externally-woken machine really can be past any cap.
+    pad_minutes = _bounded_minutes(
+        pad_minutes, "pad_minutes", lo=0, lo_open=False)
+    run_cap_minutes = _bounded_minutes(
+        run_cap_minutes, "run_cap_minutes", lo=0, lo_open=True)
     return run_minutes >= max(0.0, run_cap_minutes - pad_minutes)
 
 
@@ -1501,6 +1598,8 @@ def may_touch(
     is_serving: bool = False,
     is_cover: bool = False,
     is_handover_candidate: bool = False,
+    state_age_seconds: Optional[float] = None,
+    max_state_age_seconds: float = 300.0,
 ) -> bool:
     """Decide whether probing / health-checking a machine is allowed.
 
@@ -1531,10 +1630,17 @@ def may_touch(
         return False
     if state != "running":
         return False
+    if not _state_age_ok(state_age_seconds, max_state_age_seconds):
+        return False
     for _v in (minutes_into_shift, eff_duty, minutes_until_own_shift, prewarm_minutes):
         if _v is not None and not _is_finite_number(_v):
             return False
-    if prewarm_minutes < 0:
+    # A giant prewarm/eff window would make every resting
+    # machine "inside its window" and touchable -- the exact
+    # fake-sleep wake this gate exists to prevent.
+    if not 0 <= prewarm_minutes <= MAX_TIMING_MINUTES:
+        return False
+    if eff_duty is not None and eff_duty > MAX_TIMING_MINUTES:
         return False
     if is_serving or is_cover or is_handover_candidate:
         return True
@@ -1574,12 +1680,27 @@ def _fsync_dir_best_effort(directory: Path) -> None:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    parent_existed = path.parent.exists()
+    # Collect every ancestor this call creates: fsyncing only
+    # the immediate parent's parent leaves a freshly created
+    # intermediate directory entry itself non-durable, so a
+    # crash can lose the whole subtree (and the state in it)
+    # even though the file write was fsynced.
+    missing = []
+    ancestor = path.parent
+    while not ancestor.exists():
+        missing.append(ancestor)
+        if ancestor.parent == ancestor:
+            break
+        ancestor = ancestor.parent
     path.parent.mkdir(parents=True, exist_ok=True)
-    if not parent_existed:
-        _fsync_dir_best_effort(path.parent.parent)
+    for created in missing:
+        _fsync_dir_best_effort(created.parent)
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     try:
+        # mkstemp already creates 0o600; set it explicitly so
+        # the state file never exists with wider permissions
+        # than intended, whatever the platform/umask does.
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush(); os.fsync(fh.fileno())
@@ -1598,9 +1719,19 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     # integers may exceed this process's int<->str digit
     # limit, so it encodes via _queue_json_text (chunked)
     # into _atomic_write_text instead.
-    _atomic_write_text(
-        path, json.dumps(payload, ensure_ascii=False, indent=2,
-                         allow_nan=False))
+    text = json.dumps(payload, ensure_ascii=False, indent=2,
+                      allow_nan=False)
+    if len(text.encode("utf-8")) > MAX_STATE_FILE_BYTES:
+        # Every reader of these state files caps at
+        # MAX_STATE_FILE_BYTES: writing past it would create a
+        # file the next load refuses as corrupt -- fail here,
+        # before the replace, with memory and disk still in
+        # agreement, instead of poisoning the state.
+        raise ValueError(
+            f"state payload for {path} exceeds the "
+            f"{MAX_STATE_FILE_BYTES}-byte state cap; refusing "
+            "to write a file no loader could read back")
+    _atomic_write_text(path, text)
 
 
 # ---------------------------------------------------------------------------
@@ -1638,6 +1769,35 @@ def refresh_plan(service_count: int) -> dict[str, Any]:
     }
 
 
+def _resolve_state_path(path, *, require_existing: bool = False,
+                        label: str = "state") -> Path:
+    """Canonical state-file path, alias-safe.
+
+    Resolved once at construction (like PendingQueue): a
+    relative path keeps naming the same file after a chdir,
+    and symlink/``..`` aliases of one file share one lockfile
+    instead of splitting into two racers.  A DANGLING symlink
+    is refused: its target was deleted, and treating it as
+    "new deployment" would silently reset the guard to zero
+    and re-run/re-issue everything it existed to prevent.
+    ``require_existing`` additionally refuses a plain missing
+    file, for deployments that have already initialised state
+    and must never silently reset after a wiped state dir.
+    """
+    raw = Path(path)
+    if raw.is_symlink() and not raw.exists():
+        raise RuntimeError(
+            f"{label} state path {raw} is a dangling symlink; "
+            "refusing to reset state to a fresh deployment")
+    resolved = raw.resolve()
+    if require_existing and not resolved.exists():
+        raise FileNotFoundError(
+            f"{label} state file {resolved} does not exist "
+            "and require_existing is set; refusing to reset "
+            "state to a fresh deployment")
+    return resolved
+
+
 @dataclass
 class RefreshEpoch:
     """Epoch guard for duty-local refreshes (the N=2 pattern).
@@ -1665,17 +1825,37 @@ class RefreshEpoch:
     current_epoch: int = 0
     owner: Optional[str] = None
     state_path: Optional[str] = None
+    require_existing: bool = field(default=False, kw_only=True)
     _ran: set[tuple[int, str]] = field(default_factory=set)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     _state_established: bool = field(default=False, repr=False)
 
+    # One shift per second for ~31 years; past this the epoch
+    # is corrupt/forged, and begin_shift refuses rather than
+    # wrapping or growing without bound.  Jobs per epoch are
+    # likewise capped so the state file cannot outgrow the
+    # 1 MiB state cap and lock the guard out on next load.
+    MAX_EPOCH = 1_000_000_000
+    MAX_JOBS_PER_EPOCH = 10_000
+
     def __post_init__(self) -> None:
-        if isinstance(self.current_epoch, bool) or not isinstance(self.current_epoch, int) or self.current_epoch < 0:
-            raise ValueError("current_epoch must be a non-negative integer")
+        if isinstance(self.current_epoch, bool) or not isinstance(self.current_epoch, int) or not 0 <= self.current_epoch <= self.MAX_EPOCH:
+            raise ValueError(
+                "current_epoch must be an integer in "
+                f"[0, {self.MAX_EPOCH}]")
         if self.owner is not None and (
-                not isinstance(self.owner, str) or not self.owner.strip()):
-            raise ValueError("owner must be a non-empty string or None")
+                not isinstance(self.owner, str) or not self.owner.strip()
+                or len(self.owner) > 128):
+            raise ValueError(
+                "owner must be a non-empty string of at most "
+                "128 chars or None")
+        if not isinstance(self.require_existing, bool):
+            raise ValueError("require_existing must be a bool")
         if self.state_path:
+            self.state_path = str(_resolve_state_path(
+                self.state_path,
+                require_existing=self.require_existing,
+                label="epoch"))
             # Construction reads/creates state under the flock, so two
             # processes starting together cannot both see "missing"
             # and diverge.
@@ -1692,13 +1872,14 @@ class RefreshEpoch:
         if not isinstance(data, dict):
             raise ValueError("corrupt epoch state; expected JSON object")
         epoch = data.get("current_epoch")
-        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or not 0 <= epoch <= self.MAX_EPOCH:
             raise ValueError("corrupt epoch state; refusing to reset")
         owner = data.get("owner")
-        if owner is not None and (not isinstance(owner, str) or not owner.strip()):
+        if owner is not None and (not isinstance(owner, str) or not owner.strip() or len(owner) > 128):
             raise ValueError("corrupt epoch state; bad owner")
         ran_raw = data.get("ran", [])
-        if not isinstance(ran_raw, list):
+        if not isinstance(ran_raw, list) \
+                or len(ran_raw) > self.MAX_JOBS_PER_EPOCH:
             raise ValueError("corrupt epoch state; ran must be a list")
         ran: set[tuple[int, str]] = set()
         for entry in ran_raw:
@@ -1706,7 +1887,8 @@ class RefreshEpoch:
                     or isinstance(entry[0], bool)
                     or not isinstance(entry[0], int)
                     or entry[0] < 0 or entry[0] > epoch
-                    or not isinstance(entry[1], str) or not entry[1]):
+                    or not isinstance(entry[1], str) or not entry[1]
+                    or len(entry[1]) > 256):
                 # A ran entry from a future epoch would poison the
                 # guard (that job could never run when its epoch
                 # arrives); anything malformed refuses to load.
@@ -1747,10 +1929,17 @@ class RefreshEpoch:
         self._load_locked()
 
     def begin_shift(self, owner: str) -> int:
-        if not isinstance(owner, str) or not owner.strip():
-            raise ValueError("owner must be a non-empty string")
+        if not isinstance(owner, str) or not owner.strip() \
+                or len(owner) > 128:
+            raise ValueError(
+                "owner must be a non-empty string of at most "
+                "128 chars")
         with self._lock, self._flock():
             self._reload_locked()
+            if self.current_epoch >= self.MAX_EPOCH:
+                raise RuntimeError(
+                    "refresh epoch space exhausted; rotate the "
+                    "fleet epoch manually")
             new_epoch = self.current_epoch + 1
             new_ran = {x for x in self._ran if x[0] == new_epoch}
             # Write first, commit memory after: a failed write must
@@ -1761,7 +1950,9 @@ class RefreshEpoch:
 
     def _should_run_locked(self, machine_id: str, epoch: int, job: str) -> bool:
         if (not isinstance(machine_id, str) or not machine_id
+                or len(machine_id) > 128
                 or not isinstance(job, str) or not job
+                or len(job) > 256
                 or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
                 or epoch != self.current_epoch or machine_id != self.owner):
             return False
@@ -1792,6 +1983,8 @@ class RefreshEpoch:
             self._reload_locked()
             if not self._should_run_locked(machine_id, epoch, job):
                 return False
+            if len(self._ran) >= self.MAX_JOBS_PER_EPOCH:
+                return False  # state-size guard, fail closed
             new_ran = set(self._ran) | {(epoch, job)}
             self._persist(ran=new_ran)  # write before committing memory
             self._ran = new_ran
@@ -1817,7 +2010,8 @@ class FencingArbiter:
 
     def __init__(self, max_fence: int = 1_000_000_000,
                  state_path: str | Path | None = None,
-                 max_observe_jump: int = 1024) -> None:
+                 max_observe_jump: int = 1024,
+                 require_existing: bool = False) -> None:
         if isinstance(max_fence, bool) or not isinstance(max_fence, int) or max_fence < 1:
             raise ValueError("max_fence must be a positive integer")
         if (isinstance(max_observe_jump, bool)
@@ -1838,9 +2032,19 @@ class FencingArbiter:
         # Missing file at construction = new deployment (created
         # under lock); disappearing later raises rather than
         # re-issuing token 1.
-        self.state_path = Path(state_path) if state_path else None
+        if not isinstance(require_existing, bool):
+            raise ValueError("require_existing must be a bool")
+        self.state_path = (_resolve_state_path(
+            state_path, require_existing=require_existing,
+            label="fencing") if state_path else None)
         self._lock = threading.RLock()
         self._state_established = False
+        # Last rejected observe() as (holder, token, reason):
+        # a jump rejection is exactly the signal an operator
+        # needs to start the resync procedure below, so it is
+        # surfaced instead of vanishing into a bare False.
+        self.last_observe_rejection: Optional[
+            tuple[Any, Any, str]] = None
         if self.state_path:
             with self._locked():
                 if self.state_path.exists():
@@ -1868,8 +2072,23 @@ class FencingArbiter:
         holder = data.get("current_holder")
         if isinstance(token, bool) or not isinstance(token, int) or not 0 <= token <= self.max_fence:
             raise ValueError("corrupt fencing state; refusing to reset token")
-        if holder is not None and (not isinstance(holder, str) or not holder.strip()):
+        if holder is not None and (not isinstance(holder, str) or not holder.strip() or len(holder) > 256):
             raise ValueError("corrupt fencing state; bad holder")
+        if (token == 0) != (holder is None):
+            raise ValueError(
+                "corrupt fencing state; token/holder mismatch")
+        if token < self.current_token:
+            # The file went BACKWARDS (reset/tampered/restored
+            # stale copy): silently keeping memory ahead would
+            # let issue() overwrite it and mask a split-brain.
+            raise RuntimeError(
+                "fencing state regressed on disk; refusing to "
+                "continue -- inspect/resync manually")
+        if token == self.current_token and holder != self.current_holder:
+            raise RuntimeError(
+                "fencing state holder conflict at the same "
+                "token; refusing to continue -- inspect/resync "
+                "manually")
         if token > self.current_token:
             self.current_token = token
             self.current_holder = holder
@@ -1886,9 +2105,69 @@ class FencingArbiter:
             self._reload_locked()
             return self.current_token, self.current_holder
 
+    def headroom(self) -> int:
+        """Tokens left before exhaustion (cross-process safe)."""
+        with self._lock, self._locked():
+            self._reload_locked()
+            return self.max_fence - self.current_token
+
+    def exhaustion_warning(self, threshold_tokens: int = 1000) -> bool:
+        """True when headroom is at/below ``threshold_tokens``.
+
+        Poll this (or watch for the RuntimeWarning issue()
+        emits inside the threshold) so token exhaustion is an
+        alerted maintenance event, not a surprise lockout."""
+        if isinstance(threshold_tokens, bool) \
+                or not isinstance(threshold_tokens, int) \
+                or threshold_tokens < 0:
+            raise ValueError(
+                "threshold_tokens must be a non-negative integer")
+        return self.headroom() <= threshold_tokens
+
+    def resync(self, holder: str, token: int, *,
+               expected_current: Optional[int] = None) -> bool:
+        """Operator-confirmed resync past a rejected jump.
+
+        observe() refuses a peer token further than
+        ``max_observe_jump`` ahead (fence poisoning), but a
+        legitimately long-offline arbiter would then be stuck
+        stale forever with no recovery path.  This is that
+        path -- and it is deliberately explicit: call it only
+        after verifying the peer's (holder, token) out of band,
+        never automatically on an observe() rejection (that
+        would re-open the poisoning hole).  Forward-only,
+        capped at ``max_fence``, optionally compare-and-swap
+        on ``expected_current`` so a race with another resync
+        fails instead of silently landing elsewhere."""
+        if not isinstance(holder, str) or not holder.strip() \
+                or len(holder) > 256:
+            return False
+        if isinstance(token, bool) or not isinstance(token, int) \
+                or token < 1 or token > self.max_fence:
+            return False
+        if expected_current is not None and (
+                isinstance(expected_current, bool)
+                or not isinstance(expected_current, int)
+                or expected_current < 0):
+            return False
+        with self._lock, self._locked():
+            self._reload_locked()
+            if expected_current is not None \
+                    and expected_current != self.current_token:
+                return False
+            if token <= self.current_token:
+                return False
+            self._persist_locked(token, holder)  # disk first
+            self.current_token, self.current_holder = token, holder
+            self.last_observe_rejection = None
+            return True
+
     def issue(self, holder: str) -> int:
-        if not isinstance(holder, str) or not holder.strip():
-            raise ValueError("holder must be a non-empty string")
+        if not isinstance(holder, str) or not holder.strip() \
+                or len(holder) > 256:
+            raise ValueError(
+                "holder must be a non-empty string of at most "
+                "256 chars")
         with self._lock, self._locked():
             self._reload_locked()
             if self.current_token >= self.max_fence:
@@ -1896,6 +2175,12 @@ class FencingArbiter:
             new_token = self.current_token + 1
             self._persist_locked(new_token, holder)  # disk first
             self.current_token, self.current_holder = new_token, holder
+            if self.max_fence - new_token <= 1000:
+                warnings.warn(
+                    "fencing token space nearly exhausted: "
+                    f"{self.max_fence - new_token} tokens left; "
+                    "plan a fleet-epoch rotation",
+                    RuntimeWarning, stacklevel=2)
             return new_token
 
     def accept(self, holder: str, token: int) -> bool:
@@ -1912,17 +2197,22 @@ class FencingArbiter:
         a forged far-future token would lock out legitimate actors)
         without changing state."""
         if isinstance(token, bool) or not isinstance(token, int) or token < 1 or token > self.max_fence:
+            self.last_observe_rejection = (holder, token, "out_of_range")
             return False
-        if not isinstance(holder, str) or not holder.strip():
+        if not isinstance(holder, str) or not holder.strip() or len(holder) > 256:
+            self.last_observe_rejection = (holder, token, "bad_holder")
             return False
         with self._lock, self._locked():
             self._reload_locked()
             if token <= self.current_token:
+                self.last_observe_rejection = (holder, token, "stale")
                 return False
             if token - self.current_token > self.max_observe_jump:
+                self.last_observe_rejection = (holder, token, "jump")
                 return False
             self._persist_locked(token, holder)  # disk first
             self.current_token, self.current_holder = token, holder
+            self.last_observe_rejection = None
             return True
 
 
@@ -1954,6 +2244,15 @@ class FencingArbiter:
 #   re-encode/deepcopy to well under a megabyte of JSON even
 #   with escaping.
 PENDING_QUEUE_MAX_PAYLOAD_DEPTH = 64
+# Item-count cap: the 64 MiB file cap alone permits ~500k tiny
+# items, and every queue operation reloads/deep-copies under
+# the flock -- that is an OOM/lock-contention wedge, not a
+# deployment queue.  Enqueue refuses (never truncates) past
+# this; a file already past it is isolated as corrupt.
+PENDING_QUEUE_MAX_ITEMS = 10_000
+# Isolated corrupt files kept for forensics.  Without a cap, a
+# repeatedly-corrupting writer fills the disk 64 MiB at a time.
+PENDING_QUEUE_MAX_CORRUPT_FILES = 5
 PENDING_QUEUE_MAX_PAYLOAD_EXPANDED_SIZE = 100_000
 # One integer may carry at most this many decimal digits (sign
 # excluded) in a payload: Python's default int<->str
@@ -2358,11 +2657,11 @@ def _validate_queue_target(target: Any) -> str:
     disk is corruption (isolate-and-restart), not a second
     spelling to adopt.  Internal whitespace stays allowed."""
     if (not isinstance(target, str) or not target.strip()
-            or target != target.strip()
+            or target != target.strip() or len(target) > 256
             or _has_lone_surrogate(target)):
         raise ValueError(
             "queue target must be a non-empty trimmed string "
-            "without lone surrogates")
+            "of at most 256 chars without lone surrogates")
     return target
 
 
@@ -2533,27 +2832,75 @@ class PendingQueue:
       fails to match instead of raising.
     """
 
-    def __init__(self, path: str | Path, keep_done: int = 100) -> None:
-        if isinstance(keep_done, bool) or not isinstance(keep_done, int) or keep_done < 0:
-            raise ValueError("keep_done must be a non-negative integer")
+    def __init__(self, path: str | Path, keep_done: int = 100,
+                 *, require_existing: bool = False) -> None:
+        if isinstance(keep_done, bool) or not isinstance(keep_done, int) or not 0 <= keep_done <= PENDING_QUEUE_MAX_ITEMS:
+            raise ValueError(
+                "keep_done must be an integer in "
+                f"[0, {PENDING_QUEUE_MAX_ITEMS}]")
+        if not isinstance(require_existing, bool):
+            raise ValueError("require_existing must be a bool")
         self.keep_done = keep_done
         self._lock = threading.RLock()
         # Resolve once, at construction: a relative path must
         # keep naming the same queue (and the same sibling
         # lockfile) after the process chdirs, and symlink / ``..``
         # aliases of one queue must not split into two queues
-        # with two locks.  strict=False: the file (or its
-        # parent) need not exist yet.
-        self.path = Path(path).resolve()
+        # with two locks.  A dangling symlink is refused (its
+        # target queue was deleted; silently starting empty
+        # would drop deployments without a trace).
+        self.path = _resolve_state_path(
+            path, require_existing=require_existing, label="queue")
         self.items: list[dict[str, Any]] = []
         self.isolated_corrupt_path: Optional[Path] = None
+        # Corruption is never silent: every isolation warns,
+        # counts, and records the error for alerting callers.
+        self.corrupt_isolation_count = 0
+        self.last_corrupt_error: Optional[str] = None
+        self._loaded_signature: Any = False  # False = never loaded
         with self._lock, self._locked():
             self._load()
 
+    def _file_signature(self):
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_size,
+                st.st_mtime_ns, st.st_ctime_ns)
+
+    def _prune_corrupt_files(self, keep: Path) -> None:
+        """Bound isolated-corrupt forensics to the newest
+        PENDING_QUEUE_MAX_CORRUPT_FILES (``keep`` always kept)."""
+        try:
+            siblings = [
+                q for q in self.path.parent.glob(
+                    _glob.escape(self.path.name) + ".corrupt.*")
+                if q != keep and q.is_file() and not q.is_symlink()]
+        except OSError:
+            return
+        siblings.sort(key=lambda q: q.stat().st_mtime_ns,
+                      reverse=True)
+        for stale in siblings[PENDING_QUEUE_MAX_CORRUPT_FILES - 1:]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
     # -- persistence ---------------------------------------------------
     def _load(self) -> None:
-        if not self.path.exists():
+        # Signature cache: every operation reloads under the
+        # flock, and re-parsing a many-MiB queue each time is
+        # the lock-contention/OOM wedge.  An unchanged file
+        # (same inode/size/mtime/ctime -- ctime moves even if
+        # mtime is forged back) is already in memory; any
+        # cooperating writer replaces the file and changes it.
+        signature = self._file_signature()
+        if signature == self._loaded_signature:
+            return
+        if signature is None:
             self.items = []  # missing file = empty queue, no ghost items
+            self._loaded_signature = None
             return
         try:
             # parse_int converts <=4300-digit integers exactly
@@ -2577,6 +2924,10 @@ class PendingQueue:
                 parse_int=_parse_queue_int)
             if not isinstance(data, list):
                 raise ValueError("queue file is not a list")
+            if len(data) > PENDING_QUEUE_MAX_ITEMS:
+                raise ValueError(
+                    f"queue file holds {len(data)} items, over "
+                    f"the {PENDING_QUEUE_MAX_ITEMS}-item cap")
             seen_ids: set[str] = set()
             seen_claim_tokens: set[str] = set()
             items: list[dict[str, Any]] = []
@@ -2589,6 +2940,7 @@ class PendingQueue:
                     raise ValueError("queue item is not an object")
                 item_id, target = item.get("id"), item.get("target")
                 if (not isinstance(item_id, str) or not item_id
+                        or len(item_id) > 256
                         or item_id in seen_ids
                         or item.get("status") not in ("pending", "done")
                         or not isinstance(item.get("payload"), dict)):
@@ -2651,7 +3003,13 @@ class PendingQueue:
                     rebuilt["claim_expires_at"] = normalised_expiry
                 items.append(rebuilt)
             self.items = items
-        except (ValueError, UnicodeDecodeError):
+            # Cache only if the file did not change under us
+            # (a non-cooperating writer); otherwise the next
+            # operation re-reads.
+            self._loaded_signature = (
+                signature if self._file_signature() == signature
+                else False)
+        except (ValueError, UnicodeDecodeError) as exc:
             # Only genuine corruption is isolated -- including a
             # non-regular/oversize queue file, whose bounded-read
             # error is a ValueError (_BoundedStateReadError).
@@ -2672,16 +3030,39 @@ class PendingQueue:
                 ) from replace_exc
             self.isolated_corrupt_path = isolated
             self.items = []
+            self._loaded_signature = None
+            self.corrupt_isolation_count += 1
+            self.last_corrupt_error = f"{type(exc).__name__}: {exc}"
+            self._prune_corrupt_files(isolated)
+            # NEVER silent: pending deployments in the isolated
+            # file are not in the restarted queue, and the
+            # operator must hear about it (attribute + warning
+            # for alerting callers), not discover it later.
+            warnings.warn(
+                f"corrupt pending queue isolated to {isolated} "
+                f"({self.last_corrupt_error}); queue restarted "
+                "empty -- items in the isolated file need "
+                "manual recovery",
+                RuntimeWarning, stacklevel=3)
 
     def _save(self, items=None) -> None:
         # Chunked-int encoder, not _atomic_write_json: an
         # in-cap payload integer must save exactly even when
         # this process's int-to-string limit is lowered
         # below its digit count (fixed 4300-digit口径).
-        _atomic_write_text(
-            self.path,
-            _queue_json_text(
-                self.items if items is None else items))
+        text = _queue_json_text(
+            self.items if items is None else items)
+        if len(text.encode("utf-8")) > PENDING_QUEUE_MAX_FILE_BYTES:
+            # Writing past the read cap would make the NEXT
+            # load isolate the whole queue as corrupt -- every
+            # pending deployment lost at once.  Refuse this
+            # save instead; disk and memory stay in agreement.
+            raise ValueError(
+                "pending queue would exceed the "
+                f"{PENDING_QUEUE_MAX_FILE_BYTES}-byte queue cap; "
+                "refusing to save")
+        _atomic_write_text(self.path, text)
+        self._loaded_signature = self._file_signature()
 
     # -- queue operations ----------------------------------------------
     def _locked(self):
@@ -2705,23 +3086,6 @@ class PendingQueue:
                 continue
             kept.append(item)
         return kept
-
-    def _prune_done_locked(self) -> None:
-        # Pending items are NEVER truncated; only finished history is
-        # bounded so the file cannot grow forever.
-        done = [i for i in self.items if i.get("status") == "done"]
-        if len(done) <= self.keep_done:
-            return
-        # Drop by position, not object identity: identity only works
-        # while the same dict objects are alive in this list.
-        excess = len(done) - self.keep_done
-        kept: list[dict[str, Any]] = []
-        for item in self.items:
-            if excess > 0 and item.get("status") == "done":
-                excess -= 1
-                continue
-            kept.append(item)
-        self.items = kept
 
     # -- claim helpers -------------------------------------------------
     @staticmethod
@@ -2829,6 +3193,11 @@ class PendingQueue:
                     "payload": copy.deepcopy(payload), "status": "pending"}
             kept.append(item)
             kept = self._pruned(kept)
+            if len(kept) > PENDING_QUEUE_MAX_ITEMS:
+                raise ValueError(
+                    "pending queue is full "
+                    f"({PENDING_QUEUE_MAX_ITEMS} items); refusing "
+                    "to enqueue rather than truncating")
             self._save(kept)  # disk first, then commit memory
             self.items = kept
             return copy.deepcopy(item)
@@ -2899,8 +3268,13 @@ class PendingQueue:
                     continue
                 if self._claim_live(item, moment):
                     continue  # head in flight; target waits
-                new_items = copy.deepcopy(self.items)
-                claimed = new_items[index]
+                # Shallow list copy + copy of the one mutated
+                # item: deep-copying the whole queue under the
+                # flock is the contention wedge at scale, and
+                # payloads are never mutated in place.
+                new_items = list(self.items)
+                claimed = dict(item)
+                new_items[index] = claimed
                 claimed["claim_token"] = uuid.uuid4().hex
                 claimed["claim_expires_at"] = expiry
                 self._save(new_items)  # disk first, then memory
@@ -2920,13 +3294,15 @@ class PendingQueue:
         expiry = self._lease_expiry(moment, lease_seconds)
         with self._lock, self._locked():
             self._reload_locked()
-            new_items = copy.deepcopy(self.items)
-            for item in new_items:
+            for index, item in enumerate(self.items):
                 if item.get("id") == item_id \
                         and item.get("status") == "pending" \
                         and "claim_token" in item \
                         and self._token_matches(item, claim_token):
-                    item["claim_expires_at"] = expiry
+                    new_items = list(self.items)
+                    renewed = dict(item)
+                    renewed["claim_expires_at"] = expiry
+                    new_items[index] = renewed
                     self._save(new_items)  # disk first
                     self.items = new_items
                     return True
@@ -2940,14 +3316,16 @@ class PendingQueue:
         at lease expiry).  True only for the current token."""
         with self._lock, self._locked():
             self._reload_locked()
-            new_items = copy.deepcopy(self.items)
-            for item in new_items:
+            for index, item in enumerate(self.items):
                 if item.get("id") == item_id \
                         and item.get("status") == "pending" \
                         and "claim_token" in item \
                         and self._token_matches(item, claim_token):
-                    item.pop("claim_token", None)
-                    item.pop("claim_expires_at", None)
+                    new_items = list(self.items)
+                    released = dict(item)
+                    released.pop("claim_token", None)
+                    released.pop("claim_expires_at", None)
+                    new_items[index] = released
                     self._save(new_items)  # disk first
                     self.items = new_items
                     return True
@@ -2966,14 +3344,16 @@ class PendingQueue:
         gets False.  The claim pair is cleared on completion."""
         with self._lock, self._locked():
             self._reload_locked()
-            new_items = copy.deepcopy(self.items)
-            for item in new_items:
+            for index, item in enumerate(self.items):
                 if item.get("id") == item_id \
                         and item.get("status") == "pending" \
                         and self._token_matches(item, claim_token):
-                    item["status"] = "done"
-                    item.pop("claim_token", None)
-                    item.pop("claim_expires_at", None)
+                    new_items = list(self.items)
+                    completed = dict(item)
+                    completed["status"] = "done"
+                    completed.pop("claim_token", None)
+                    completed.pop("claim_expires_at", None)
+                    new_items[index] = completed
                     new_items = self._pruned(new_items)
                     self._save(new_items)  # disk first
                     self.items = new_items

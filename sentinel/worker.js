@@ -537,6 +537,70 @@ function _canonicalHostname(hostRaw) {
   return host.toLowerCase();
 }
 
+// IP-literal policy, same口径 as the Python adapters /
+// provider_registry: global unicast, loopback and inert
+// documentation nets only.  Private/CGNAT/link-local (cloud
+// metadata 169.254.169.254, fd00:ec2::254, 100.100.100.200),
+// ULA, multicast, reserved and transition spellings
+// (IPv4-mapped, NAT64, 6to4, Teredo) are refused -- the wake
+// credential / health probe must never go to a metadata or
+// private literal.  DNS names are not resolved here.
+function _ipv4LiteralAllowed(host) {
+  const parts = host.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n)))
+    return true; // DNS name
+  const [a, b] = parts;
+  if (a === 127) return true; // loopback
+  if ((a === 192 && b === 0 && parts[2] === 2) ||
+      (a === 198 && b === 51 && parts[2] === 100) ||
+      (a === 203 && b === 0 && parts[2] === 113)) return true;
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT
+  if (a === 169 && b === 254) return false; // link-local/metadata
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && (b === 168 || (b === 0 && parts[2] <= 2) ||
+      (b === 88 && parts[2] === 99))) return false;
+  if (a === 198 && (b === 18 || b === 19)) return false;
+  return true;
+}
+function _ipv6LiteralAllowed(hostRaw) {
+  // Expand to 8 groups (embedded IPv4 already normalised to
+  // hex groups by the URL parser, but accept it raw too).
+  let text = hostRaw.toLowerCase();
+  const v4 = text.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) {
+    const o = v4[2].split(".").map(Number);
+    text = v4[1] + ((o[0] << 8) | o[1]).toString(16) + ":" +
+      ((o[2] << 8) | o[3]).toString(16);
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return false;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1]
+    ? halves[1].split(":") : [];
+  if (halves.length === 1 && head.length !== 8) return false;
+  const groups = [...head,
+    ...Array(8 - head.length - tail.length).fill("0"), ...tail]
+    .map((g) => parseInt(g || "0", 16));
+  if (groups.length !== 8 || groups.some((g) => !(g >= 0 && g <= 65535)))
+    return false;
+  const is = (...prefix) => prefix.every((v, i) => groups[i] === v);
+  if (is(0, 0, 0, 0, 0, 0, 0, 1)) return true; // ::1 loopback
+  if (is(0x2001, 0xdb8)) return true; // documentation
+  if (is(0, 0, 0, 0, 0, 0xffff)) return false; // v4-mapped
+  if (is(0, 0, 0, 0, 0, 0)) return false; // v4-compatible / ::
+  if (is(0x64, 0xff9b)) return false; // NAT64 (incl. local-use)
+  if (groups[0] === 0x2002) return false; // 6to4
+  if (groups[0] === 0x2001 && groups[1] <= 0x01ff) return false;
+  // Global unicast 2000::/3 only (ULA/link-local/multicast/
+  // discard/reserved all fall outside).
+  return (groups[0] & 0xe000) === 0x2000;
+}
+function _ipLiteralAllowed(host) {
+  return host.includes(":") ? _ipv6LiteralAllowed(host)
+    : _ipv4LiteralAllowed(host);
+}
+
 const _UNRESERVED_CHARS =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
 
@@ -594,6 +658,7 @@ function _canonicalBaseUrl(raw) {
     }
     hostForUrl = u.hostname; // compressed, bracketed
     if (!hostForUrl.startsWith("[")) return invalid;
+    if (!_ipLiteralAllowed(hostRaw)) return invalid;
   } else {
     if (authority.includes("[") || authority.includes("]") ||
         authority.split(":").length > 2)
@@ -604,6 +669,7 @@ function _canonicalBaseUrl(raw) {
     const host = _canonicalHostname(hostRaw);
     if (!host) return invalid;
     if (_isPlaceholderHost(host)) return { error: "placeholder" };
+    if (!_ipLiteralAllowed(host)) return invalid;
     hostForUrl = host;
   }
   let port = null;
@@ -656,6 +722,47 @@ function _canonicalBaseUrl(raw) {
                 (port !== null ? ":" + port : "") + path };
 }
 
+// Conservative duplicate-comparison key for a canonical base
+// URL (never fetched): loopback aliases unified and the path
+// percent-decoded REPEATEDLY before empty/dot segments
+// resolve (;params stays part of the path), so /a%2fb,
+// /a%252fb and /a/b -- spellings
+// some consumer decodes into one endpoint -- collide here
+// even though their wire forms differ.  Same口径 as
+// provider_registry._canonical_url_key.
+function _baseUrlDedupKey(canonical) {
+  const m = canonical.match(/^https:\/\/([^/]*)(\/.*)?$/);
+  if (!m) return canonical;
+  let authority = m[1];
+  const portMatch = authority.match(/^(.*):(\d+)$/);
+  let port = "";
+  if (portMatch && !authority.endsWith("]")) {
+    authority = portMatch[1]; port = ":" + portMatch[2];
+  } else if (portMatch && authority.includes("]:")) {
+    const idx = authority.lastIndexOf("]:");
+    port = authority.slice(idx + 1); authority = authority.slice(0, idx + 1);
+  }
+  if (authority === "localhost" || authority === "[::1]" ||
+      /^127\.\d+\.\d+\.\d+$/.test(authority))
+    authority = "loopback";
+  let path = m[2] || "";
+  for (let i = 0; i < 5; i++) {
+    const next = path.replace(/%([0-9A-Fa-f]{2})/g,
+      (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    if (next === path) break;
+    path = next;
+  }
+  const segments = [];
+  for (const segment of path.replaceAll("\\", "/").split("/")) {
+    const head = segment;
+    if (head === "" || head === ".") continue;
+    if (head === "..") { segments.pop(); continue; }
+    segments.push(head);
+  }
+  return "https://" + authority + port +
+    (segments.length ? "/" + segments.join("/") : "");
+}
+
 function _validBaseUrl(raw) {
   return _canonicalBaseUrl(raw).url || null;
 }
@@ -676,7 +783,7 @@ function _validateMachines(parsed) {
       return { machines: [], error: "machines_table_invalid" };
     }
     if (typeof m.id !== "string" || !m.id || m.id.length > 128 ||
-        m.id !== m.id.trim() || /[\s\x00-\x1f\x7f/\\]/.test(m.id) ||
+        m.id !== m.id.trim() || /[\s\x00-\x1f\x7f/\\%?#]/.test(m.id) ||
         m.id === "." || m.id === ".." || m.id.includes("..")) {
       return { machines: [], error: "machines_table_invalid" };
     }
@@ -698,8 +805,9 @@ function _validateMachines(parsed) {
     // so trailing-root-dot / %70-unreserved / :0443 / case /
     // trailing-slash spellings of one machine collide here
     // exactly as they do in load_config.
-    if (baseUrls.has(baseUrl)) return { machines: [], error: "machines_table_duplicate_base_url" };
-    baseUrls.add(baseUrl);
+    const dedupKey = _baseUrlDedupKey(baseUrl);
+    if (baseUrls.has(dedupKey)) return { machines: [], error: "machines_table_duplicate_base_url" };
+    baseUrls.add(dedupKey);
     machines.push({ id: m.id, account: m.account || null, role: m.role, baseUrl });
   }
   if (machines.filter((m) => m.role === "service").length < 2) {
@@ -1478,13 +1586,27 @@ export default {
         const prevResumedAt = current ? current.dutyResumedAt || 0 : 0;
         const strictlyNewerResume = dutyResumedAtMs != null
           && dutyResumedAtMs > 0 && dutyResumedAtMs > prevResumedAt;
-        const sameDutyResumed = Boolean(current) && !dutyChanged
+        const resumeEpochClaim = Boolean(current) && !dutyChanged
           && platformStatus === "running"
           && ((["suspended", "down", "cooldown"]
                  .includes(current.platformStatus)
                && (dutyResumedAtMs == null || strictlyNewerResume))
               || (current.platformStatus === "unknown"
                   && strictlyNewerResume));
+        // Boot-window rolling guard: a status flap
+        // (running -> unknown/down -> running) that restamps
+        // dutyResumedAt=now each time would otherwise renew
+        // the cold-start tolerance and clear the failure
+        // count forever, so a dead duty machine is never
+        // covered.  A same-duty resume epoch is only honoured
+        // when the previous epoch is at least one wake-retry
+        // cooldown old; a genuine re-resume inside that
+        // window keeps the earlier epoch (cover may come
+        // sooner -- the Fail-Closed direction), while a
+        // handover (dutyChanged) is unaffected.
+        const sameDutyResumed = resumeEpochClaim &&
+          (prevResumedAt <= 0 ||
+           Date.now() - prevResumedAt >= WAKE_RETRY_COOLDOWN_MS);
         const state = {
           dutyId: body.dutyId,
           nextDutyId: body.nextDutyId || null,
@@ -1507,7 +1629,11 @@ export default {
             if (dutyChanged || !current || sameDutyResumed)
               return incoming != null ? incoming : Date.now();
             const prev = current.dutyResumedAt || 0;
-            if (prev > 0 && incoming != null) return Math.min(prev, incoming);
+            // An incoming stamp OLDER than the stored epoch
+            // is stale/conflicting evidence: keeping prev
+            // stops it shortening the boot tolerance and
+            // waking a standby over a still-booting duty.
+            if (prev > 0 && incoming != null) return prev;
             return prev > 0 ? prev : (incoming != null ? incoming : Date.now());
           })(),
           consecutiveFailures: (dutyChanged || recoveredFromStale

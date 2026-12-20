@@ -77,6 +77,7 @@ import os
 import re
 import threading
 import time
+import zlib
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -232,6 +233,44 @@ def _canonical_hostname(host_raw: str) -> Optional[str]:
     return host.lower()
 
 
+def _ip_literal_allowed(host: str) -> bool:
+    """IP-literal host policy: global unicast, loopback and the
+    inert documentation nets only.  Private / CGNAT / link-local
+    (cloud metadata 169.254.169.254, fd00:ec2::254, 100.100.100.200)
+    / ULA / multicast / reserved / unspecified literals are
+    refused, as are transition spellings (IPv4-mapped/compatible,
+    NAT64, 6to4, Teredo) whose embedded IPv4 another consumer
+    might reinterpret.  DNS names are not resolved here (that
+    would be a TOCTOU-prone lookup, not a pin); this closes the
+    literal spelling only.  Documentation nets stay allowed:
+    they are unroutable test addresses, and the alignment corpus
+    treats [2001:db8::1] as a format-good URL."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True  # DNS name, judged elsewhere
+    if ip.is_loopback:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        if ip in ipaddress.ip_network("192.0.2.0/24") or \
+                ip in ipaddress.ip_network("198.51.100.0/24") or \
+                ip in ipaddress.ip_network("203.0.113.0/24"):
+            return True
+        return bool(ip.is_global and not ip.is_multicast
+                    and ip not in ipaddress.ip_network("192.88.99.0/24"))
+    if ip in ipaddress.ip_network("2001:db8::/32"):
+        return True
+    if (ip.ipv4_mapped is not None or ip.sixtofour is not None
+            or ip.teredo is not None
+            or ip in ipaddress.ip_network("64:ff9b::/96")
+            or ip in ipaddress.ip_network("64:ff9b:1::/48")
+            or ip in ipaddress.ip_network("2001::/23")):
+        return False
+    # Global unicast is 2000::/3; everything else (ULA,
+    # link-local, multicast, discard, reserved) is refused.
+    return ip in ipaddress.ip_network("2000::/3") and bool(ip.is_global)
+
+
 def _valid_https_url(value: Any, *,
                      allow_http_loopback: bool = False) -> bool:
     """Strict https-URL acceptance, same口径 as
@@ -303,6 +342,8 @@ def _valid_https_url(value: Any, *,
                                   and scheme == "http" and loopback):
         return False
     if _is_placeholder_host(host):
+        return False
+    if not _ip_literal_allowed(host):
         return False
     if path:
         if not _URL_PATH_RE.fullmatch(path) \
@@ -513,14 +554,21 @@ _UNRESERVED = frozenset(
 
 
 def _canonical_url_key(url: Any) -> Optional[str]:
-    """Canonical comparison key for a ready/base URL, or None
-    when it is not a usable https URL (validity itself is
-    judged elsewhere): lowercase scheme/host, trailing root
-    dot and default :443 dropped, IPv6 compressed, trailing
-    path slashes stripped, percent-escapes of unreserved
-    characters decoded -- the scheduler canonical form, so
-    case/:443/trailing-slash spellings of one endpoint
-    compare equal."""
+    """Conservative comparison key for a ready/base URL, or None
+    when it is not a usable https URL (validity itself is judged
+    elsewhere).  This key is ONLY for duplicate / points-at
+    checks, never fetched, so it canonicalises harder than the
+    wire spelling: lowercase scheme/host, trailing root dot and
+    default :443 dropped, IPv6 compressed, loopback aliases
+    (localhost / 127.0.0.0/8 / ::1) unified, and the path is
+    percent-decoded REPEATEDLY (bounded) before empty/dot
+    segments are resolved (``;params`` stays part of the
+    path, per the established口径) -- so ``/a%2fb``,
+    ``/a%252fb``, ``/a/b``, ``/a%3bx/b``-style and
+    ``/%252e%252e/`` spellings that some consumer decodes into
+    the same endpoint compare equal here even though the wire
+    forms differ.  Refusing a merely-encoding-distinct endpoint
+    as a duplicate is the Fail-Closed direction."""
     if not isinstance(url, str) or not _valid_https_url(url):
         return None
     match = re.match(r"([A-Za-z][A-Za-z0-9+.-]*)://", url)
@@ -542,15 +590,34 @@ def _canonical_url_key(url: Any) -> Optional[str]:
             return None
         if colon:
             port_text = port_part
+    if host_for_url in ("localhost", "[::1]") or (
+            host_for_url.startswith("127.")
+            and _ASCII_DIGITS_RE.fullmatch(
+                host_for_url.replace(".", ""))):
+        host_for_url = "loopback"
     port = int(port_text) if port_text else None
     if port == 443:
         port = None
-    path = _PERCENT_ESCAPE_RE.sub(
-        lambda m: chr(int(m.group(1), 16))
-        if chr(int(m.group(1), 16)) in _UNRESERVED
-        else "%" + m.group(1).upper(), path.rstrip("/"))
+    decoded = path
+    for _ in range(5):
+        nxt = _PERCENT_ESCAPE_RE.sub(
+            lambda m: chr(int(m.group(1), 16)), decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    segments: list[str] = []
+    for segment in decoded.replace("\\", "/").split("/"):
+        head = segment
+        if head in ("", "."):
+            continue
+        if head == "..":
+            if segments:
+                segments.pop()
+            continue
+        segments.append(head)
+    key_path = "/" + "/".join(segments) if segments else ""
     return (f"https://{host_for_url}"
-            f"{f':{port}' if port else ''}{path}")
+            f"{f':{port}' if port else ''}{key_path}")
 
 
 def _check_ready_endpoints(specs: Mapping[str, "ProviderSpec"],
@@ -606,6 +673,17 @@ def spec_from_machine(cfg: Mapping[str, Any],
     mid = machine.get("id")
     if not isinstance(mid, str) or not mid.strip():
         raise ValueError("machine id must be a non-empty string")
+    mid = mid.strip()
+    # Same id shape load_config enforces: a hand-built config
+    # must not smuggle a slash/percent/space id past the
+    # registry into an adapter path (``a%2fb`` double-decodes
+    # to a different machine on some providers), nor a
+    # whitespace-padded twin of another machine's id.
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", mid) \
+            or ".." in mid:
+        raise ValueError(
+            f"machine id {mid!r} is not a safe id "
+            "([A-Za-z0-9._-], no '..')")
     merged = _merged_provider_cfg(cfg, machine)
     where = f"machine {mid!r} provider"
     ptype = merged.get("type", "instabox")
@@ -678,10 +756,14 @@ def spec_from_machine(cfg: Mapping[str, Any],
             or not _URL_PATH_RE.fullmatch(ready_path) \
             or _BAD_PERCENT_RE.search(ready_path) \
             or "//" in ready_path \
-            or any(re.split(r";|%3[bB]", piece, maxsplit=1)[0]
-                   .lower().replace("%2e", ".") in (".", "..")
+            or any(re.split(r";|%3[bB]|%253[bB]", piece,
+                            maxsplit=1)[0]
+                   .lower().replace("%252e", ".")
+                   .replace("%2e", ".") in (".", "..")
                    for segment in ready_path.rstrip("/").split("/")
-                   for piece in re.split(r"%2[fF]|%5[cC]", segment)):
+                   for piece in re.split(
+                       r"%2[fF]|%5[cC]|%252[fF]|%255[cC]",
+                       segment)):
         raise ValueError(
             f"{where}.ready_path must be a plain path like '/readyz', "
             f"got {ready_path!r}")
@@ -750,6 +832,7 @@ def specs_from_config(cfg: Mapping[str, Any], *,
     if not isinstance(machines, list) or not machines:
         raise ValueError("config.machines must be a non-empty list")
     specs: dict[str, ProviderSpec] = {}
+    seen_folded: dict[str, str] = {}
     for machine in machines:
         if not isinstance(machine, Mapping):
             raise ValueError("each machine must be an object")
@@ -758,6 +841,13 @@ def specs_from_config(cfg: Mapping[str, Any], *,
         spec = spec_from_machine(cfg, machine)
         if spec.machine_id in specs:
             raise ValueError(f"duplicate machine id {spec.machine_id!r}")
+        folded = spec.machine_id.casefold()
+        if folded in seen_folded:
+            raise ValueError(
+                f"machine ids {seen_folded[folded]!r} and "
+                f"{spec.machine_id!r} differ only by case; "
+                "provider id case-sensitivity is not assumed")
+        seen_folded[folded] = spec.machine_id
         specs[spec.machine_id] = spec
     if service_only and len(specs) < 2:
         raise ValueError("need at least 2 service machines")
@@ -1183,6 +1273,9 @@ class ProviderRegistry:
                     f"(0, {cap:g}], got {value!r}")
         probe = ready_probe or self.ready_probe
         started = clock()
+        if isinstance(started, bool) or not isinstance(
+                started, (int, float)) or not math.isfinite(started):
+            raise ValueError("clock must return finite seconds")
         result = ReadinessResult(machine_id=machine_id, ready=False)
 
         def finish(stage: str, error: str = "") -> ReadinessResult:
@@ -1205,6 +1298,7 @@ class ProviderRegistry:
                 result.error = f"{type(exc).__name__}: {exc}"[:300]
             if state == "running":
                 result.instance_running = True
+                running_seen_at = clock()
                 break
             if state in ("cooldown", "down"):
                 return finish(
@@ -1225,8 +1319,44 @@ class ProviderRegistry:
             return finish("ready")
         result.app_ready = False
         app_deadline = clock() + app_timeout
+        # may_touch TOCTOU: the running observation that
+        # authorises an app probe ages.  Probing a machine
+        # that has since been suspended can wake a resting
+        # machine (fake sleep / aligned clocks), so a probe
+        # is only issued on a running observation younger
+        # than this TTL; older evidence is refreshed through
+        # the provider API first, and a machine no longer
+        # running is never probed again in this wait.
+        state_ttl = min(max(float(poll), 1.0), 30.0)
         while True:
             result.polls += 1
+            if clock() - running_seen_at > state_ttl:
+                try:
+                    state = self.get_state(machine_id)
+                    result.api_ok = True
+                    result.last_state = state
+                except Exception as exc:
+                    state = None
+                    result.error = (
+                        f"{type(exc).__name__}: {exc}")[:300]
+                if state == "running":
+                    running_seen_at = clock()
+                elif state in ("suspended", "cooldown", "down"):
+                    result.instance_running = False
+                    return finish(
+                        "failed",
+                        f"instance became {state} during app "
+                        "wait; not probing a resting machine")
+                else:
+                    # Unknown: touch nothing this round.
+                    remaining = app_deadline - clock()
+                    if remaining <= 0:
+                        return finish(
+                            "app", result.error or
+                            "app not ready; instance state "
+                            "unknown at deadline")
+                    sleep(min(poll, remaining))
+                    continue
             try:
                 ok = bool(probe(spec)) if probe is not None \
                     else http_ready_probe(spec)
@@ -1256,6 +1386,65 @@ class ProviderRegistry:
         if not accepted.api_ok:
             return accepted, None
         return accepted, self.wait_until_ready(machine_id, **wait_kw)
+
+
+
+_PROBE_THREADS: set = set()
+_PROBE_THREADS_LOCK = threading.Lock()
+_MAX_PROBE_THREADS = 32
+
+
+def _content_encodings(headers: Any) -> list[str]:
+    values = []
+    if headers is not None:
+        get_all = getattr(headers, "get_all", None)
+        if callable(get_all):
+            values = list(get_all("Content-Encoding") or [])
+        elif hasattr(headers, "get"):
+            value = headers.get("Content-Encoding")
+            if value is None and hasattr(headers, "items"):
+                value = ",".join(str(v) for k, v in headers.items()
+                                 if str(k).lower() == "content-encoding")
+            if value:
+                values = [value]
+    tokens = []
+    for value in values:
+        tokens.extend(t.strip().lower() for t in str(value).split(",")
+                      if t.strip())
+    return tokens
+
+
+def _decode_content(raw: bytes, headers: Any, cap: int) -> bytes:
+    """Undo Content-Encoding with a hard OUTPUT cap.
+
+    We ask for identity, but a peer may still send gzip/deflate
+    unsolicited: decoding it bounded (output cap, complete-stream
+    and no-trailing-garbage checks) beats treating a healthy
+    provider as permanently unknown, and a zip bomb hits the
+    same cap as a plain oversized body.  Unknown codings raise.
+    """
+    body = raw
+    for token in reversed(_content_encodings(headers)):
+        if token == "identity":
+            continue
+        if token in ("gzip", "x-gzip"):
+            wbits = 31
+        elif token == "deflate":
+            wbits = 15
+        else:
+            raise ValueError(f"unsupported content-encoding {token!r}")
+        obj = zlib.decompressobj(wbits)
+        try:
+            body = obj.decompress(body, cap + 1)
+        except zlib.error as exc:
+            raise ValueError("corrupt compressed body") from exc
+        if len(body) > cap or obj.unconsumed_tail:
+            raise ValueError("decompressed body too large")
+        if not obj.eof or obj.unused_data:
+            raise ValueError("truncated/trailing compressed body")
+    if len(body) > cap:
+        raise ValueError("body too large")
+    return body
 
 
 def http_ready_probe(spec: ProviderSpec) -> bool:
@@ -1316,7 +1505,8 @@ def http_ready_probe(spec: ProviderSpec) -> bool:
             return None
 
     req = urllib.request.Request(url, method="GET",
-                                 headers={"Accept": "application/json"})
+                                 headers={"Accept": "application/json",
+                                          "Accept-Encoding": "identity"})
     opener = urllib.request.build_opener(_NoRedirect,
                                          urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + float(spec.api_timeout_seconds)
@@ -1333,6 +1523,9 @@ def http_ready_probe(spec: ProviderSpec) -> bool:
                 # Status alone proves readiness; no body read.
                 return True
             expect = spec.ready_expect.encode("utf-8", "replace")
+            encodings = _content_encodings(
+                getattr(resp, "headers", None))
+            compressed = any(t != "identity" for t in encodings)
             body = bytearray()
             read_chunk = getattr(resp, "read1", None) or resp.read
             while len(body) < 65536:
@@ -1364,8 +1557,16 @@ def http_ready_probe(spec: ProviderSpec) -> bool:
                 if not chunk:
                     break  # EOF
                 body += chunk
-                if expect in body:
+                if not compressed and expect in body:
                     return True
+            if compressed:
+                try:
+                    decoded = _decode_content(
+                        bytes(body), getattr(resp, "headers", None),
+                        65536)
+                except ValueError:
+                    return False
+                return expect in decoded
             return expect in body
 
     def _run() -> None:
@@ -1376,9 +1577,17 @@ def http_ready_probe(spec: ProviderSpec) -> bool:
 
     thread = threading.Thread(target=_run, daemon=True,
                               name="ready-probe-deadline-watchdog")
+    with _PROBE_THREADS_LOCK:
+        _PROBE_THREADS.difference_update(
+            {t for t in _PROBE_THREADS if not t.is_alive()})
+        if len(_PROBE_THREADS) >= _MAX_PROBE_THREADS:
+            # Abandoned slow-drip/DNS threads must not
+            # accumulate without bound across ticks.
+            return False
+        _PROBE_THREADS.add(thread)
     thread.start()
     thread.join(max(0.0, deadline - time.monotonic()))
-    if thread.is_alive():
+    if thread.is_alive() or time.monotonic() >= deadline:
         # Slow drip past the total deadline: not-ready, and the
         # tick is freed now.  Shut the response socket down
         # best-effort so the abandoned daemon thread unblocks

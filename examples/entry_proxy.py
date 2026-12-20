@@ -767,6 +767,42 @@ def _valid_hostname(host: object) -> Optional[str]:
     return host.lower()
 
 
+_METADATA_IPS = frozenset({
+    "169.254.169.254", "169.254.170.2", "100.100.100.200",
+    "fd00:ec2::254", "fe80::a9fe:a9fe"})
+
+
+def _unusable_ip_literal(host: object) -> bool:
+    """True for an IP-literal host that must never be a duty
+    upstream: cloud-metadata addresses (incl. the
+    CGNAT-spelled Alibaba one and IPv4-mapped spellings),
+    link-local, unspecified, multicast and reserved space.
+    RFC1918 / ULA / CGNAT (Tailscale-style) and loopback
+    stay legal -- a duty machine on a private network is a
+    legitimate deployment; a metadata endpoint is not a
+    duty machine, and visitor traffic (with its cookies /
+    Authorization) must never be proxied to one because a
+    target payload or allowlist entry was poisoned.
+    Hostnames are not judged here.  Same口径 as
+    runtime._unusable_ip_literal."""
+    if not isinstance(host, str):
+        return False
+    text = host.strip().strip("[]").lower()
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    if str(addr) in _METADATA_IPS or text in _METADATA_IPS:
+        return True
+    # is_reserved covers ::1 in ipaddress; loopback stays legal.
+    return bool(addr.is_link_local or addr.is_unspecified
+                or addr.is_multicast
+                or (addr.is_reserved and not addr.is_loopback))
+
+
 def _valid_base_url(url: object) -> Optional[str]:
     """Normalised https base URL (http only for loopback dev).
 
@@ -851,6 +887,8 @@ def _valid_base_url(url: object) -> Optional[str]:
         port = int(digits)
         if not 1 <= port <= 65535:
             return None
+    if _unusable_ip_literal(host):
+        return None        # metadata/link-local/etc: never duty
     loopback = host in ("127.0.0.1", "localhost", "::1")
     if scheme != "https" and not (scheme == "http" and loopback):
         return None
@@ -1388,7 +1426,13 @@ class TargetFile:
             st = self.path.stat()
         except OSError:
             return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
+        # (dev, ino) is the file identity -- ino alone repeats
+        # across filesystems, so a symlink retargeted to another
+        # mount with a coincidentally equal ino/mtime/size was
+        # invisible.  ctime_ns catches metadata-only replacement
+        # (retarget/relink) that preserves mtime+size.
+        return (st.st_dev, st.st_ino, st.st_mtime_ns,
+                st.st_ctime_ns, st.st_size)
 
     def refresh(self, *, force: bool = False,
                 wait: bool = False) -> Optional[DutyTarget]:
@@ -4759,6 +4803,15 @@ def _validated_render_inputs(upstreams: dict,
                 f"the scheme -- use an https base_url for "
                 f"generation (http loopback remains valid "
                 f"for the core proxy's own dev serving)")
+        if valid in normalised.values():
+            # Two machine ids naming ONE canonical upstream:
+            # a handover between them switches entry to the
+            # same endpoint it already serves, then suspends
+            # the "old" machine -- identity ambiguity, refused
+            # like a duplicate id (load_config口径).
+            raise ValueError(
+                f"duplicate base_url {valid!r} for upstream "
+                f"{mid!r}; each machine needs its own upstream")
         normalised[mid] = valid
     host = _valid_hostname(public_host)
     if host is None:
@@ -4825,7 +4878,13 @@ def render_nginx(upstreams: dict, public_host: str) -> str:
 #   pushes the duty target; a tiny local script (or config
 #   management) rewrites the duty-naming lines below from that
 #   target (validating fence/expiry like entry_proxy.py) and
-#   reloads nginx.  The rewrite must keep ALL THREE kinds of
+#   reloads nginx.  Floor-reset protocol: ordering is
+#   (fence, at) lexicographic -- a HIGHER fence outranks any
+#   at, including a far-future at accepted before a clock
+#   correction; never compare at across fences, or the
+#   keeper's fence-bump recovery push (new fence, at=now)
+#   is refused as stale and traffic sticks on the old duty.
+#   The rewrite must keep ALL THREE kinds of
 #   duty-naming line in sync: the upstream `server` line, the
 #   `proxy_set_header Host` line in BOTH locations (the duty
 #   machine's own host:port -- platforms route by Host, so the
@@ -5836,6 +5895,12 @@ def render_caddy(upstreams: dict, public_host: str) -> str:
 # * ONE upstream: the current duty machine, rewritten from the
 #   keeper-pushed target (fence/expiry validated, e.g. by
 #   entry_proxy.py --check-target) followed by a graceful reload.
+#   Floor-reset protocol: ordering is (fence, at)
+#   lexicographic -- a HIGHER fence outranks any at,
+#   including a far-future at accepted before a clock
+#   correction; never compare at across fences, or the
+#   keeper's fence-bump recovery push (new fence, at=now)
+#   is refused as stale and traffic sticks on the old duty.
 #   All SIX reverse_proxy blocks below (request-no-store,
 #   request-Cache_Control, GET/HEAD-with-body x2, static,
 #   dynamic) name the SAME duty; a rewrite must replace
@@ -7130,6 +7195,24 @@ function validBaseUrl(value) {{
     if (!host.startsWith("[") || !host.endsWith("]"))
       return null;
   }} else if (!validHostname(host)) return null;
+  // Metadata / link-local / unspecified / multicast /
+  // reserved IP literals are never a duty upstream
+  // (core _unusable_ip_literal口径; RFC1918/ULA/CGNAT and
+  // loopback stay legal).  The URL parser has already
+  // compressed IPv6, so prefix checks are exact enough:
+  // fe8/fe9/fea/feb = fe80::/10, ff = multicast, and the
+  // mapped-metadata spelling ::ffff:a9fe:a9fe.
+  const bare = host.replace(/^\\[|\\]$/g, "");
+  if (["169.254.169.254", "169.254.170.2",
+       "100.100.100.200", "fd00:ec2::254",
+       "fe80::a9fe:a9fe", "::ffff:a9fe:a9fe",
+       "::", "0.0.0.0"].includes(bare)
+      || bare.startsWith("169.254.")
+      || /^fe[89ab][0-9a-f]*:/.test(bare)
+      || /^ff[0-9a-f]*:/.test(bare)
+      || (/^[0-9]+(?:\\.[0-9]+){{3}}$/.test(bare)
+         && Number(bare.split(".")[0]) >= 224))
+    return null;
   const path = url.pathname.replace(/\\/+$/, "");
   return "https://" + host
     + (port !== null && port !== 443 ? ":" + port : "")
@@ -11026,6 +11109,12 @@ def load_upstreams(config_path: Optional[str],
                         f"base_url for service machine "
                         f"{mid!r}: {m['base_url']!r}; refusing "
                         f"to start with it in the allowlist")
+                if valid in upstreams.values():
+                    raise SystemExit(
+                        f"--config {config_path}: duplicate "
+                        f"base_url {valid!r} for service machine "
+                        f"{mid!r}; two ids naming one upstream "
+                        f"make duty identity ambiguous")
                 upstreams[mid] = valid
                 config_service_count += 1
     for item in upstream_args or []:
@@ -11039,6 +11128,11 @@ def load_upstreams(config_path: Optional[str],
                 f"duplicate machine id {mid!r} in --upstream / "
                 f"--config; refusing to let one silently "
                 f"override the other's allowlisted URL")
+        if valid in upstreams.values():
+            raise SystemExit(
+                f"duplicate base_url {valid!r} in --upstream / "
+                f"--config; two ids naming one upstream make "
+                f"duty identity ambiguous")
         seen_ids.add(mid)
         upstreams[mid] = valid
     if config_path and config_service_count == 0 \

@@ -93,6 +93,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 from typing import Any, Callable, Mapping, Optional
 
 # States the keeper understands (see PlatformClient in src/keeper.py).
@@ -220,6 +221,8 @@ def _valid_machine_id(machine_id: Any) -> str:
             or any(ord(c) < 33 or ord(c) == 127 for c in machine_id)
             or machine_id in (".", "..") or ".." in machine_id
             or "/" in machine_id or "\\" in machine_id
+            or "%" in machine_id or "?" in machine_id
+            or "#" in machine_id
             or _is_placeholder(machine_id)):
         raise PlatformUnknownError(
             f"invalid machine id {machine_id!r} (fail-closed)")
@@ -267,6 +270,39 @@ def _retry_after_seconds(headers: Any) -> float:
     except Exception:
         return 0.0
 
+
+
+def _ip_literal_allowed(host: str) -> bool:
+    """Global unicast / loopback / inert documentation IP
+    literals only: private, CGNAT, link-local (cloud metadata
+    169.254.169.254, fd00:ec2::254, 100.100.100.200), ULA,
+    multicast, reserved and transition spellings (IPv4-mapped,
+    NAT64, 6to4, Teredo -- embedded IPv4 another consumer may
+    reinterpret) are refused, so a credential is never sent to
+    a metadata/private literal.  DNS names are not resolved
+    here; this closes the literal spelling only."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    if ip.is_loopback:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        if ip in ipaddress.ip_network("192.0.2.0/24") or \
+                ip in ipaddress.ip_network("198.51.100.0/24") or \
+                ip in ipaddress.ip_network("203.0.113.0/24"):
+            return True
+        return bool(ip.is_global and not ip.is_multicast
+                    and ip not in ipaddress.ip_network("192.88.99.0/24"))
+    if ip in ipaddress.ip_network("2001:db8::/32"):
+        return True
+    if (ip.ipv4_mapped is not None or ip.sixtofour is not None
+            or ip.teredo is not None
+            or ip in ipaddress.ip_network("64:ff9b::/96")
+            or ip in ipaddress.ip_network("64:ff9b:1::/48")
+            or ip in ipaddress.ip_network("2001::/23")):
+        return False
+    return ip in ipaddress.ip_network("2000::/3") and bool(ip.is_global)
 
 
 def _validate_base_url(base: str, *, allow_http_loopback: bool) -> str:
@@ -394,6 +430,10 @@ def _validate_base_url(base: str, *, allow_http_loopback: bool) -> str:
             or host.endswith(_PLACEHOLDER_TLDS)):
         raise PlatformUnknownError(
             "base_url still contains a placeholder host")
+    if not _ip_literal_allowed(host):
+        raise PlatformUnknownError(
+            "base_url IP literal is private/link-local/metadata/"
+            "reserved (fail-closed)")
     # Path segments, same口径 as load_config / the sentinel
     # Worker / both entry forms: pchar charset only, an
     # empty ("//") segment -- trailing slashes stripped
@@ -513,6 +553,11 @@ def _close_response_quietly(response: Any) -> None:
         pass
 
 
+_WATCHDOG_THREADS: set = set()
+_WATCHDOG_LOCK = threading.Lock()
+_MAX_WATCHDOG_THREADS = 32
+
+
 def _run_before_deadline(fn: Callable[[], Any], deadline: float,
                          what: str, on_timeout: Any = None) -> Any:
     """Run ``fn`` in a daemon watchdog thread under an ABSOLUTE
@@ -538,9 +583,17 @@ def _run_before_deadline(fn: Callable[[], Any], deadline: float,
 
     thread = threading.Thread(target=_run, daemon=True,
                               name="adapter-deadline-watchdog")
+    with _WATCHDOG_LOCK:
+        _WATCHDOG_THREADS.difference_update(
+            {t for t in _WATCHDOG_THREADS if not t.is_alive()})
+        if len(_WATCHDOG_THREADS) >= _MAX_WATCHDOG_THREADS:
+            raise PlatformUnknownError(
+                f"{what}: too many abandoned watchdog threads "
+                "(slow-drip/DNS); state unknown")
+        _WATCHDOG_THREADS.add(thread)
     thread.start()
     thread.join(max(0.0, deadline - time.monotonic()))
-    if thread.is_alive():
+    if thread.is_alive() or time.monotonic() > deadline:
         if on_timeout is not None:
             try:
                 on_timeout()
@@ -611,6 +664,10 @@ def _read_capped_inner(response: Any, cap: int, deadline: float) -> bytes:
             raise PlatformUnknownError("response read returned None; state unknown")
         if isinstance(chunk, str):
             chunk = chunk.encode("utf-8", "replace")
+        if len(chunk) > 65_536:
+            raise PlatformUnknownError(
+                "response read returned an oversized chunk; "
+                "state unknown")
         if not chunk:
             break
         total += len(chunk)
@@ -621,6 +678,81 @@ def _read_capped_inner(response: Any, cap: int, deadline: float) -> bytes:
         raise PlatformUnknownError(
             "response read exceeded deadline (slow drip?); state unknown")
     return b"".join(chunks)
+
+
+def _header_values(headers: Any, name: str) -> list:
+    if headers is None:
+        return []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        return [str(v) for v in (get_all(name) or [])]
+    if hasattr(headers, "items"):
+        return [str(v) for k, v in headers.items()
+                if str(k).lower() == name.lower()]
+    if hasattr(headers, "get"):
+        value = headers.get(name)
+        return [str(value)] if value is not None else []
+    return []
+
+
+def _decode_body(raw: bytes, headers: Any, cap: int) -> bytes:
+    """Undo Content-Encoding under a hard OUTPUT cap.
+
+    We request identity, but an unsolicited gzip/deflate body
+    from a healthy provider must not read as permanently
+    unknown; a zip bomb, truncated stream, trailing garbage
+    or unknown coding is unknown, never partially decoded.
+    Declared Content-Length is cross-checked: conflicting
+    duplicates, a declaration over the cap, or a short body
+    are all unknown (a lying length must not smuggle a
+    truncated state past the JSON audit)."""
+    declared = []
+    for value in _header_values(headers, "Content-Length"):
+        for part in value.split(","):
+            part = part.strip()
+            if not part.isascii() or not part.isdigit():
+                raise PlatformUnknownError(
+                    "malformed Content-Length; state unknown")
+            declared.append(int(part))
+    if len(set(declared)) > 1:
+        raise PlatformUnknownError(
+            "conflicting Content-Length; state unknown")
+    if declared and declared[0] != len(raw):
+        raise PlatformUnknownError(
+            "Content-Length does not match body; state unknown")
+    if declared and declared[0] > cap:
+        raise PlatformUnknownError("response too large; state unknown")
+    tokens = []
+    for value in _header_values(headers, "Content-Encoding"):
+        tokens.extend(t.strip().lower() for t in value.split(",")
+                      if t.strip())
+    body = raw
+    for token in reversed(tokens):
+        if token == "identity":
+            continue
+        if token in ("gzip", "x-gzip"):
+            wbits = 31
+        elif token == "deflate":
+            wbits = 15
+        else:
+            raise PlatformUnknownError(
+                f"unsupported content-encoding {token!r}; "
+                "state unknown")
+        obj = zlib.decompressobj(wbits)
+        try:
+            body = obj.decompress(body, cap + 1)
+        except zlib.error as exc:
+            raise PlatformUnknownError(
+                "corrupt compressed body; state unknown") from exc
+        if len(body) > cap or obj.unconsumed_tail:
+            raise PlatformUnknownError(
+                "decompressed response too large; state unknown")
+        if not obj.eof or obj.unused_data:
+            raise PlatformUnknownError(
+                "truncated/trailing compressed body; state unknown")
+    if len(body) > cap:
+        raise PlatformUnknownError("response too large; state unknown")
+    return body
 
 
 def _backoff_wait(attempt: int, retry_after: float) -> float:
@@ -899,6 +1031,32 @@ class GenericHttpAdapter:
                 raise PlatformUnknownError(
                     f"paths.{action} must be a plain path: no scheme, "
                     "query, fragment or placeholder (fail-closed)")
+            # Same segment口径 as a base-URL path, judged on
+            # the template with the placeholder as one inert
+            # segment: bad percent-encoding, an empty segment,
+            # or a dot segment in plain / %2e / ;params /
+            # %2f-spliced / DOUBLE-encoded (%252e, %252f)
+            # spelling must not let the rendered call reach a
+            # different endpoint than the template names (a
+            # provider/proxy decoding twice reads
+            # /v1/%252e%252e/admin as /v1/../admin).
+            probe = template.replace("{machine_id}", "machine")
+            if not _URL_PATH_RE.fullmatch(probe) or re.search(
+                    r"%(?![0-9A-Fa-f]{2})", probe) or "\\" in probe \
+                    or "//" in probe.rstrip("/") or any(
+                        re.split(r";|%3[bB]|%253[bB]", piece,
+                                 maxsplit=1)[0].lower()
+                        .replace("%252e", ".").replace("%2e", ".")
+                        in (".", "..")
+                        for segment in probe.rstrip("/").split("/")
+                        for piece in re.split(
+                            r"%2[fF]|%5[cC]|%252[fF]|%255[cC]",
+                            segment)):
+                raise PlatformUnknownError(
+                    f"paths.{action} must be a plain path: no "
+                    "empty/dot segment (encoded or double-"
+                    "encoded spellings included) or bad "
+                    "percent-encoding (fail-closed)")
             paths[action] = template
         return paths
 
@@ -1086,6 +1244,7 @@ class GenericHttpAdapter:
             request.add_header(self._auth_header,
                                self._auth_prefix + self._api_key)
             request.add_header("Accept", "application/json")
+            request.add_header("Accept-Encoding", "identity")
             for name, value in self._headers.items():
                 request.add_header(name, value)
             if data is not None:
@@ -1105,7 +1264,10 @@ class GenericHttpAdapter:
                         getattr(response, "headers", None))
                     raw = _read_capped(response, self._max_response_bytes,
                                        deadline)
-                    body = raw.decode("utf-8", "replace")
+                    body = _decode_body(
+                        raw, getattr(response, "headers", None),
+                        self._max_response_bytes).decode(
+                            "utf-8", "replace")
             except urllib.error.HTTPError as exc:
                 status = exc.code
                 retry_after = _retry_after_seconds(getattr(exc, "headers", None))

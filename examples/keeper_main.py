@@ -39,15 +39,21 @@ import socket
 import stat
 import sys
 import tempfile
+import unicodedata
 import uuid
 import time
 from pathlib import Path
 
+# Shadow/--check must be zero-write on disk: importing the
+# local modules must not drop __pycache__ beside them (the
+# state dir is likewise only created under --execute).
+sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from provider_registry import (ProviderRegistry, has_per_machine_provider,  # noqa: E402
+                               _valid_https_url as _provider_valid_url,
                                is_placeholder_secret, is_placeholder_url,
                                normalize_state_map, specs_from_config,
                                validate_specs)
@@ -366,7 +372,7 @@ def _validate_instabox_env(cfg: dict) -> None:
                     "in .env")
             base = env.get("API_BASE", "") or os.environ.get(
                 "INSTABOX_API_BASE", "")
-            if not _valid_https_url(base.strip()):
+            if not _provider_valid_url(base.strip()):
                 raise ValueError(
                     f"API base for account {label} (ACCOUNT_{label}_"
                     "API_BASE or INSTABOX_API_BASE) must be a real "
@@ -385,7 +391,7 @@ def _validate_instabox_env(cfg: dict) -> None:
             or len(os.environ.get("INSTABOX_API_KEY", "").strip()) < 8:
         raise ValueError("INSTABOX_API_KEY is missing/a placeholder in .env")
     base = os.environ.get("INSTABOX_API_BASE", "")
-    if not _valid_https_url(base.strip()):
+    if not _provider_valid_url(base.strip()):
         raise ValueError("INSTABOX_API_BASE must be a real https URL in .env")
 
 
@@ -596,7 +602,21 @@ def preflight(cfg: dict, *, execute: bool = False, check: bool = False,
             errors.append(
                 f"sentinel enabled but {token_env} is missing/a "
                 "placeholder/shorter than 16 chars")
+    # Sentinel/entry URLs carry bearer tokens: judge them by
+    # the provider口径 too, so a private/link-local/metadata
+    # IP literal is refused at preflight, not discovered as
+    # a token sent to 169.254.169.254 at heartbeat time.
+    if isinstance(sentinel, dict) and sentinel.get("enabled") is True:
+        if not _provider_valid_url(sentinel.get("base_url")):
+            errors.append(
+                "sentinel.base_url must be a real https URL "
+                "(no placeholder/private/metadata IP literal)")
     entry = cfg.get("entry") if isinstance(cfg, dict) else None
+    if isinstance(entry, dict) and entry.get("webhook_url"):
+        if not _provider_valid_url(entry.get("webhook_url")):
+            errors.append(
+                "entry.webhook_url must be a real https URL "
+                "(no placeholder/private/metadata IP literal)")
     # Legacy mode (handover disabled) + a configured entry channel
     # + no ready probe: entry pushes carry no ready flag, so the
     # entry layer holds the new duty pending and trial-promotes it
@@ -615,7 +635,7 @@ def preflight(cfg: dict, *, execute: bool = False, check: bool = False,
             unprobed = sorted(
                 mid for mid, spec in specs_from_config(cfg).items()
                 if spec.app_ready_required and (
-                    not _valid_https_url(spec.app_ready_url)))
+                    not _provider_valid_url(spec.app_ready_url)))
         except (ValueError, TypeError):
             unprobed = []  # spec errors already reported above
         if unprobed:
@@ -733,6 +753,7 @@ def _validate_declared_allowed(source: dict,
             or any(not isinstance(mid, str) or not mid
                    for mid in declared)
             or len(set(declared)) != len(declared)
+            or len({m.casefold() for m in declared}) != len(declared)
             or not set(declared) <= set(fleet)
             or not set(derived) <= set(declared)):
         raise ValueError(
@@ -989,7 +1010,8 @@ def _preflight_generated(items: list) -> None:
     seen_real: dict = {}
     seen_inode: dict = {}
     for path, _text, _mode, overwrite in items:
-        real = os.path.realpath(path)
+        real = unicodedata.normalize(
+            "NFC", os.path.realpath(path)).casefold()
         if real in seen_real:
             raise _GeneratedFileRefused(
                 f"{path} and {seen_real[real]} name the same "
@@ -1025,13 +1047,52 @@ def _same_file_alias(a: Path, b: Path) -> bool:
     """True when two paths name one file: same realpath (covers
     ``./``/``..`` spellings and symlinked parents, existing or
     not) or, when both exist, the same inode (hardlinks)."""
-    if os.path.realpath(a) == os.path.realpath(b):
+    # Case/NFC-folded realpaths too: on a case-insensitive or
+    # normalising filesystem (APFS/NTFS) Config.json and
+    # config.json are one file even though neither exists yet
+    # for the inode check below; on Linux refusing the pair
+    # is merely conservative.
+    fold = lambda p: unicodedata.normalize(
+        "NFC", os.path.realpath(p)).casefold()
+    if fold(a) == fold(b):
         return True
     try:
         sta, stb = os.lstat(a), os.lstat(b)
     except OSError:
         return False
     return (sta.st_dev, sta.st_ino) == (stb.st_dev, stb.st_ino)
+
+
+def _ensure_generated_parent(parent: Path) -> None:
+    """Create missing parent directories mode 0700 each.
+
+    ``mkdir(parents=True)`` leaves intermediate directories at
+    the umask default, so a freshly created secrets directory
+    could be world-traversable even though the files land
+    0600.  Each missing component is created 0700; a
+    component that appears concurrently as a symlink or
+    non-directory is refused rather than followed."""
+    missing = []
+    cur = parent
+    while not os.path.lexists(cur):
+        missing.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            st = os.lstat(directory)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise _GeneratedFileRefused(
+                    f"{directory} appeared as a symlink or "
+                    "non-directory during generation; refusing")
+        _fsync_dir_best_effort(directory.parent)
+    if not parent.is_dir():
+        raise _GeneratedFileRefused(
+            f"{parent} is not a directory; refusing to "
+            "generate files in it")
 
 
 def _write_generated_files(items: list) -> None:
@@ -1067,8 +1128,24 @@ def _write_generated_files(items: list) -> None:
     encoded = [(path, text.encode("utf-8"), mode, overwrite)
                for path, text, mode, overwrite in items]
     for path, _data, _mode, _overwrite in encoded:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_generated_parent(path.parent)
     _preflight_generated(items)  # re-judge after parent creation
+    # Pin each parent directory's identity: if a parent path
+    # is swapped for another directory (symlink/bind) after
+    # staging, committing through the spelling would land
+    # the generated file in the wrong place.  Re-checked
+    # before backup, before every commit and before rollback.
+    parent_ids = {}
+    for path, _data, _mode, _overwrite in encoded:
+        st = os.stat(path.parent)
+        parent_ids[str(path)] = (st.st_dev, st.st_ino)
+
+    def _check_parent(path) -> None:
+        st = os.stat(path.parent)
+        if (st.st_dev, st.st_ino) != parent_ids[str(path)]:
+            raise OSError(
+                f"{path.parent} changed during generation; "
+                "refusing to write through the replacement")
     # entry: [tmp, path, overwrite, backup|None, existed_inode,
     #         committed, tmp_consumed, staged_inode]
     staged: list = []
@@ -1097,6 +1174,7 @@ def _write_generated_files(items: list) -> None:
         for entry in staged:
             _tmp, path, overwrite = entry[0], entry[1], entry[2]
             failing = path
+            _check_parent(path)
             try:
                 st = os.lstat(path)
             except FileNotFoundError:
@@ -1126,6 +1204,7 @@ def _write_generated_files(items: list) -> None:
         for entry in staged:
             tmp, path = entry[0], entry[1]
             failing = path
+            _check_parent(path)
             if entry[4] is not None:
                 st = os.lstat(path)
                 if not stat.S_ISREG(st.st_mode) or \
@@ -1160,6 +1239,7 @@ def _write_generated_files(items: list) -> None:
                 entry[2], entry[3]
             if entry[5]:  # committed: restore or remove
                 try:
+                    _check_parent(path)
                     # Only roll back OUR file: if the destination
                     # was swapped after commit, deleting/restoring
                     # over the replacement would destroy foreign
@@ -1440,7 +1520,7 @@ def cmd_generate_sentinel(args) -> int:
             problems.append(f"machine id {m.get('id')!r} is not a safe id")
             continue
         base = m.get("baseUrl") or ""
-        if not _valid_https_url(base):
+        if not _provider_valid_url(base):
             problems.append(
                 f"machine {m['id']} base_url {base!r} is still a "
                 "placeholder or not a clean https URL")
@@ -1528,6 +1608,19 @@ def _resolve_holder_id(args, cfg: dict) -> tuple[str, bool]:
             return value, not is_placeholder_secret(value)
     host = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname()) or "host"
     return f"keeper-{host}", False
+
+def _tick_exit_code(result, *, execute: bool) -> int:
+    """--once exit code: a tick blocked by an unresolved
+    pending intent (no new plan writes this tick) is not a
+    success a cron/supervisor should sleep on, even though
+    the tick itself did not raise.  The runtime discards a
+    pending intent after its age cap, so this is a bounded
+    block -- but each blocked one-shot must say so."""
+    if execute and isinstance(result, dict) \
+            and result.get("pending_blocked"):
+        return 1
+    return 0
+
 
 def main(argv=None) -> int:
     # allow_abbrev=False: argparse prefix matching would silently
@@ -1644,17 +1737,6 @@ def main(argv=None) -> int:
         print("check OK (read-only)" if result["ok"] else
               "check FAILED: fix keys/ids/base URL; nothing was touched")
         return 0 if result["ok"] else 1
-    try:
-        runner = KeeperRunner(cfg, adapter, state_dir=args.state_dir,
-                              execute=args.execute, holder_id=holder_id)
-    except Exception as exc:
-        print(f"keeper startup error: {exc}\ncheck config timings, "
-              "state-dir permissions and holder id", file=sys.stderr)
-        if os.environ.get("KEEPER_DEBUG"):
-            raise
-        return 2
-    print(f"keeper {'EXECUTE' if args.execute else 'SHADOW'} mode; "
-          f"holder {holder_id}; duty now: {runner.slot().duty_id}")
     interval = args.interval
     if interval is None:
         raw_tick = (cfg.get("keeper") or {}).get("tick_seconds", 60) \
@@ -1681,10 +1763,22 @@ def main(argv=None) -> int:
             return 2
         print(f"WARNING {msg}", file=sys.stderr)
     try:
+        runner = KeeperRunner(cfg, adapter, state_dir=args.state_dir,
+                              execute=args.execute, holder_id=holder_id)
+    except Exception as exc:
+        print(f"keeper startup error: {exc}\ncheck config timings, "
+              "state-dir permissions and holder id", file=sys.stderr)
+        if os.environ.get("KEEPER_DEBUG"):
+            raise
+        return 2
+    print(f"keeper {'EXECUTE' if args.execute else 'SHADOW'} mode; "
+          f"holder {holder_id}; duty now: {runner.slot().duty_id}")
+    try:
         if args.once:
-            print(json.dumps(runner.tick(), indent=2, ensure_ascii=False,
+            result = runner.tick()
+            print(json.dumps(result, indent=2, ensure_ascii=False,
                              default=str))
-            return 0
+            return _tick_exit_code(result, execute=args.execute)
         runner.run(interval_seconds=interval)
     except KeyboardInterrupt:
         print("stopped")
