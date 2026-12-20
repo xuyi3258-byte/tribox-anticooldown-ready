@@ -5,6 +5,28 @@
 
 ## Unreleased
 
+- 生产通用改进脱敏同步：新增 `docs/production-lessons.md`
+  （来自真实三机生产审计第 5–9 轮的通用教训，已脱敏、
+  架构不同处只给原则不给代码）：fence 上限覆盖签发方
+  真实量级+夹具真实量级、manual 维护保护来源/TTL/
+  逐角色过期/空数组不覆盖、invalid/jump/epoch 受控
+  接纳 pending 确认、capture 备份标记原子+sha 清单、
+  受控同步删除 symlink 父段 realpath+源缺失不删、
+  回滚 re-gate/wait 不累计 bypass/manual 永不
+  bypass/双 pending 只处理最旧、verify 分
+  TRANSIENT 重试不计次 vs CONFIRMED 才回滚+exec
+  信封拆包+空格文件名分隔、manifest epoch 数值
+  比较/坏行隔离/重复行取 max、密钥轮换锁+哈希
+  复查、告警去重键按事故不按时间取整、统一入口
+  原则（单公开地址/休息直链不公开/入口不摸休息机
+  单飞负缓存/ready 门控/静态 stale 限静态/客户端
+  切备用防循环）。代码小改：`rotation_feasibility`
+  新增 handover 须小于 shift 一条（此前
+  `handover_minutes >= shift_minutes` 仍报 feasible，
+  现记入 problems；**行为变更**：交班时长不小于
+  一个班长的参数组合现在判不可行）。README 顶部
+  与目录加生产教训链接。
+
 - Gemini 审计轮（基于截断上传，逐条核实后修真问题）：fence
   resync CAS+耗尽告警、PendingQueue 损坏隔离告警+.corrupt
   只留 5、executed_ticks 容量 1000→16384、未来时间戳拒收

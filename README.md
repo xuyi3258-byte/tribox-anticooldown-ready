@@ -4,7 +4,7 @@
 
 
 
-[English](README.en.md) · 中文（本文） · 📖 [使用指引（通俗版：适合谁/一步步部署/红线/故障排查/FAQ）](docs/使用指引.md) · [部署清单](docs/deployment.md)
+[English](README.en.md) · 中文（本文） · 📖 [使用指引（通俗版：适合谁/一步步部署/红线/故障排查/FAQ）](docs/使用指引.md) · [部署清单](docs/deployment.md) · [生产教训（真实三机审计通用教训）](docs/production-lessons.md)
 
 免费云机器多机轮班防撞冷却工具包：让 2~5 台「闲置会暂停、连跑有上限、超限进冷却」的机器轮流值班，**永远不要同时冷却**。
 
@@ -511,6 +511,7 @@ docs/deployment.md    部署清单: keeper 放置/入口层/影子验收/冷恢�
 docs/使用指引.md      通俗版指引: 适合谁/一步步部署/红线/故障排查/FAQ
 docs/访客访问层.md    访客入口规矩: 只落值班机/无感交班时序与极限/禁探活休息机
 docs/验收场景.md      验收场景清单: 已测范围/人工项/物理极限
+docs/production-lessons.md  生产教训: 真实三机审计第 5-9 轮通用教训 (脱敏, 只给原则)
 examples/keeper_main.py  开箱入口: --init / --check / 影子主循环·--once / --execute
 examples/entry_proxy.py  访客入口反代: 只读 duty 目标、禁探活休息机; python3 examples/entry_proxy.py --init <目录> 生成 nginx/Caddy/Worker 配置 (docs/访客访问层.md)
 examples/health_server.py  业务健康示例: /healthz 存活 vs /readyz 就绪 (进程/DB/依赖/版本, 回调或 env 文件可配)
