@@ -1,11 +1,18 @@
 # tribox keeper via Docker Compose: shadow mode by default.
 #
-#   mkdir -p data/state
-#   cp config.example.json data/config.json   # then fill it in
-#   touch .env                                # then put API keys in it
-#   sudo chown -R 10001:10001 data            # container uid must write state
-#   docker compose up -d
-#   docker compose logs -f keeper             # watch shadow decisions
+# Setup, in order:
+#   1. python3 examples/keeper_main.py --init  # config.json + .env,
+#      then fill in real machine ids/base_urls + real keys, and set
+#      a UNIQUE KEEPER_HOLDER_ID in .env per keeper process
+#      (or: cp config.example.json data/config.json and fill it in)
+#   2. mkdir -p data/state
+#      cp config.json data/config.json   # if you used --init above
+#      sudo chown -R 10001:10001 data    # container uid writes state
+#   3. docker compose up -d
+#   4. docker compose logs -f keeper     # watch shadow decisions
+#   5. Only after shadow acceptance, uncomment command: + --execute.
+# Optional sentinel: keeper_main.py --generate-sentinel
+# wrangler.toml first, then examples/deploy/deploy-sentinel.sh.
 #
 # SHADOW FIRST: the image CMD runs the keeper main loop without
 # --execute, so it only logs what it WOULD do.  After the shadow
@@ -14,16 +21,28 @@
 # --execute -- and `docker compose up -d` again.
 #
 # Secrets live in .env only (never in this file, never in the
-# image).  config.json + keeper state live in ./data.
+# image), mounted read-only and parsed by the keeper itself
+# (--env-file in the image CMD / command below) --
+# deliberately NOT compose env_file:: Docker's env-file
+# syntax (quoting/comment rules) differs from the keeper
+# .env parser, so one file would mean two different secret
+# values depending on the launcher.  One parser, one口径,
+# in every template (systemd/Docker/cron).
+# config.json + keeper state live in ./data.
+# Entry target: if config entry.target_file is set, it MUST be
+# under /data (e.g. /data/state/entry.json, host path
+# ./data/state/entry.json for the entry process) -- the container
+# root filesystem is read_only, so a target_file anywhere else
+# (repo/working dir, /tmp) fails every tick and the entry layer
+# never receives a target.
 services:
   keeper:
     build: .
     image: tribox-keeper
     container_name: tribox-keeper
     restart: unless-stopped
-    env_file:
-      - .env
     volumes:
+      - ./.env:/run/secrets/keeper.env:ro
       - ./data:/data
     # Uncomment ONLY after shadow acceptance, to actually execute:
     # command:
@@ -31,6 +50,8 @@ services:
     #   - examples/keeper_main.py
     #   - --config
     #   - /data/config.json
+    #   - --env-file
+    #   - /run/secrets/keeper.env
     #   - --state-dir
     #   - /data/state
     #   - --execute
@@ -42,3 +63,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

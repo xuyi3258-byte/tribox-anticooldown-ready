@@ -75,9 +75,13 @@ from __future__ import annotations
 
 import concurrent.futures
 import http.client
+import ipaddress
 import json
+import math
 import os
+import random
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -113,33 +117,95 @@ _STATE_ALIASES = {
     "down": "down",
 }
 
-# Exact placeholder values only.  Substring matching false-kills
-# real keys/ids that merely contain e.g. "xxx" or "replace".
+# Placeholder detection is IDENTICAL in both adapters -- the
+# two examples must not disagree about what counts as an
+# unfilled template, and neither may disagree with
+# scheduler/provider_registry/runtime/keeper_main/the
+# sentinel Worker.  Unmistakable template words are
+# SUBSTRING-matched (a suffix glued onto ``placeholder`` /
+# ``replace-me`` / ``changeme`` / ``your-`` / ``example``
+# must not pass as a real secret/host merely by meeting a
+# length floor); short words (``xxx``/``todo``/``none``...)
+# stay exact or separator-prefix only, so a real key merely
+# CONTAINING them (or "replace" without "-me") survives.
+_PLACEHOLDER_SUBSTRINGS = ("placeholder", "replace-me", "replace_me",
+                           "changeme", "change-me", "your-", "your_",
+                           "example")
 _PLACEHOLDER_VALUES = frozenset({
-    "example.com", "https://api.example.com", "replace-me",
-    "your-api-key", "your-machine-id", "changeme", "xxx",
-    "placeholder", "todo",
+    "example.com", "example.org", "example.net",
+    "replace-me", "replace_me", "your-api-key", "your_api_key",
+    "your-machine-id", "your_machine_id", "changeme", "change-me",
+    "xxx", "placeholder", "todo", "tbd", "none", "null",
 })
+_PLACEHOLDER_HOSTS = ("example.com", "example.org", "example.net")
+_PLACEHOLDER_TLDS = (".example", ".invalid", ".test", ".localhost")
+# Strict-host口径 mirrored from scheduler._canonical_hostname
+# / the sentinel's _canonicalHostname: ASCII DNS labels of
+# 1-63 chars or a strict dotted quad; numeric/hex-TLD
+# reinterpretations refused (see _validate_base_url).
+_HOST_LABEL_RE = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+_HEX_LAST_LABEL_RE = re.compile(r"0[xX][0-9A-Fa-f]*")
+_ASCII_DIGITS_RE = re.compile(r"[0-9]+")
+_URL_PATH_RE = re.compile(r"/[A-Za-z0-9\-._~!$&'()*+,;=:@/%]*\Z")
 
 
 def _is_placeholder(value: str) -> bool:
     v = value.strip().lower()
     if v in _PLACEHOLDER_VALUES:
         return True
-    # Placeholder hosts incl. subdomains: api.example.com,
-    # machine-a.example.com, example.org/.net -- but a real key/id
-    # merely containing "example" is NOT a placeholder.
-    host = urllib.parse.urlsplit(v).hostname if "://" in v else v
-    host = (host or "").rstrip(".")
-    return bool(host) and (host in ("example.com", "example.org", "example.net")
-                           or host.endswith((".example.com", ".example.org",
-                                             ".example.net")))
+    if v.startswith(("<", "{", "${")) or v.endswith((">", "}")):
+        # Unfilled template wrapping, one口径 in every layer:
+        # <your-key>, {key}, {{key}}, ${KEY}, and the
+        # half-wrapped spellings (leading {, trailing }/>) --
+        # a brace INSIDE a real key is not a template.
+        return True
+    if "://" in v:
+        # URL context: judge the HOST only, exactly the
+        # scheduler/sentinel placeholder-host test below --
+        # a path segment or a non-prefix "your-"/"example"
+        # label spelling is not a placeholder host.
+        try:
+            host = urllib.parse.urlsplit(v).hostname or ""
+        except ValueError:
+            return True  # malformed URL: refuse
+        host = host.rstrip(".")
+        return not host or (
+            "placeholder" in host or "replace-me" in host
+            or host.startswith(("your-", "your_"))
+            or host in _PLACEHOLDER_HOSTS
+            or host.endswith(tuple("." + h
+                                   for h in _PLACEHOLDER_HOSTS))
+            or host.endswith(_PLACEHOLDER_TLDS))
+    if any(word in v for word in _PLACEHOLDER_SUBSTRINGS):
+        return True  # suffix-glued template: placeholder-123...
+    if v.startswith(tuple(word + sep
+                          for word in _PLACEHOLDER_VALUES
+                          for sep in ("-", "_"))):
+        return True  # todo-123... / xxx_123... (exact word + suffix)
+    if v.startswith(("todo", "xxx")):
+        return True  # todo123... / xxx123... (glued suffix)
+    host = v.rstrip(".")
+    # Host口径 identical to scheduler._is_placeholder_host /
+    # the sentinel's _isPlaceholderHost: example.com/org/net
+    # and subdomains, .example/.invalid/.test/.localhost,
+    # placeholder/replace-me anywhere in the host, your-*
+    # as a prefix.
+    return bool(host) and (
+        "placeholder" in host or "replace-me" in host
+        or host.startswith(("your-", "your_"))
+        or host in _PLACEHOLDER_HOSTS
+        or host.endswith(tuple("." + h for h in _PLACEHOLDER_HOSTS))
+        or host.endswith(_PLACEHOLDER_TLDS)
+    )
 
 
 def _valid_machine_id(machine_id: Any) -> str:
     if (not isinstance(machine_id, str) or not machine_id.strip()
             or machine_id != machine_id.strip() or len(machine_id) > 128
             or any(ord(c) < 33 or ord(c) == 127 for c in machine_id)
+            or machine_id in (".", "..") or ".." in machine_id
+            or "/" in machine_id or "\\" in machine_id
             or _is_placeholder(machine_id)):
         raise PlatformUnknownError(f"invalid machine id {machine_id!r} (fail-closed)")
     return machine_id
@@ -183,6 +249,461 @@ def _retry_after_seconds(headers: Any) -> float:
 class PlatformUnknownError(RuntimeError):
     """Platform state is unknown; the keeper must touch nothing."""
 
+
+def _validate_base_url(base: str, *, allow_http_loopback: bool) -> str:
+    """Validate https://host[:port][/path]; reject bad port/IPv6/host.
+
+    Host/port口径 identical to scheduler._validate_https_url
+    / the sentinel's _canonicalBaseUrl (the spelling is
+    retained as given, never canonicalised): placeholder
+    hosts refused here too (not only by the caller's
+    _is_placeholder pre-check), strict ASCII DNS labels
+    (1-63 chars, total <=253, one trailing root dot) or a
+    strict dotted quad, numeric/hex-TLD reinterpretations
+    (``999.1.1.1``, ``0177.0.0.1``, ``0x7f.1``, ``127.1``,
+    ``2130706433``, ``a.b.c.123``, ``example.0x7f``)
+    refused, bracketed IPv6 must parse and carry no zone id
+    (``[fe80::1%25eth0]``), and the port is judged from the
+    raw text -- empty (``https://host:/``), 0, non-numeric
+    and out-of-range ports are all refused, never left to
+    urlsplit's silent None.  At most 512 chars, same cap as
+    load_config/the sentinel."""
+    if len(base) > 512 or any(ord(c) < 33 or ord(c) > 126
+                               for c in base):
+        raise PlatformUnknownError(
+            "base_url must be printable ASCII (punycode for "
+            "IDN hosts) and at most 512 chars")
+    match = re.match(r"([A-Za-z][A-Za-z0-9+.-]*)://", base)
+    if match is None:
+        raise PlatformUnknownError(
+            "base_url must be https://host[/path] with no "
+            "userinfo/query/fragment (fail-closed)")
+    scheme = match.group(1).lower()
+    authority, sep, rest = base[match.end():].partition("/")
+    path = "/" + rest if sep else ""
+    if not authority or "@" in authority or "?" in base \
+            or "#" in base or "\\" in base:
+        raise PlatformUnknownError(
+            "base_url must be https://host[/path] with no "
+            "userinfo/query/fragment (fail-closed)")
+    port_text = None
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end == -1:
+            raise PlatformUnknownError(
+                "base_url has an invalid host (fail-closed)")
+        host_raw, tail = authority[1:end], authority[end + 1:]
+        if tail:
+            if not tail.startswith(":"):
+                raise PlatformUnknownError(
+                    "base_url has an invalid host (fail-closed)")
+            port_text = tail[1:]
+        if "%" in host_raw:  # no IPv6 zone ids
+            raise PlatformUnknownError(
+                "base_url bracketed host must not carry a "
+                "zone id (fail-closed)")
+        try:
+            host = ipaddress.IPv6Address(host_raw).compressed
+        except ValueError as exc:
+            raise PlatformUnknownError(
+                "base_url bracketed host is not a valid IPv6 "
+                "literal") from exc
+    else:
+        if "[" in authority or "]" in authority \
+                or authority.count(":") > 1:
+            raise PlatformUnknownError(
+                "base_url has an invalid host (fail-closed)")
+        host_raw, colon, port_part = authority.partition(":")
+        if colon:
+            port_text = port_part
+        if "%" in host_raw:
+            raise PlatformUnknownError(
+                f"base_url host {host_raw!r} must not be "
+                "percent-encoded (fail-closed)")
+        host = host_raw[:-1] if host_raw.endswith(".") else host_raw
+        labels = host.split(".")
+        if not host or len(host) > 253 or any(
+                not _HOST_LABEL_RE.fullmatch(label)
+                for label in labels):
+            raise PlatformUnknownError(
+                f"base_url host {host_raw!r} is not a valid "
+                "DNS name or IP")
+        if _HEX_LAST_LABEL_RE.fullmatch(labels[-1]):
+            raise PlatformUnknownError(
+                f"base_url host {host_raw!r} is not a valid "
+                "DNS name or IP")
+        if _ASCII_DIGITS_RE.fullmatch(labels[-1]):
+            # Numeric TLD: only a strict dotted quad may look
+            # like this; anything else is reinterpreted as an
+            # IPv4 address by some parser (inet_aton/WHATWG).
+            if (len(labels) != 4
+                    or not all(_ASCII_DIGITS_RE.fullmatch(label)
+                               for label in labels)
+                    or any((len(label) > 1
+                            and label.startswith("0"))
+                           or int(label) > 255
+                           for label in labels)):
+                raise PlatformUnknownError(
+                    f"base_url host {host_raw!r} is not a "
+                    "valid DNS name or IP")
+        host = host.lower()
+    if port_text is not None:
+        if not port_text or not port_text.isascii() \
+                or not port_text.isdigit():
+            raise PlatformUnknownError(
+                "base_url has a malformed port (fail-closed)")
+        digits = port_text.lstrip("0") or "0"
+        if len(digits) > 5 or not 1 <= int(digits) <= 65535:
+            raise PlatformUnknownError(
+                "base_url port must be within 1..65535 "
+                "(fail-closed)")
+    loopback = host in ("localhost", "127.0.0.1", "::1")
+    scheme_ok = scheme == "https" or (
+        scheme == "http" and loopback and allow_http_loopback)
+    if not scheme_ok:
+        raise PlatformUnknownError(
+            "base_url must be https://host[/path] with no "
+            "userinfo/query/fragment (fail-closed)")
+    # Placeholder hosts, scheduler/sentinel口径 (see
+    # _is_placeholder): the credential must never be sent to
+    # one, however this function was reached.
+    if ("placeholder" in host or "replace-me" in host
+            or host.startswith(("your-", "your_"))
+            or host in _PLACEHOLDER_HOSTS
+            or host.endswith(tuple("." + h
+                                   for h in _PLACEHOLDER_HOSTS))
+            or host.endswith(_PLACEHOLDER_TLDS)):
+        raise PlatformUnknownError(
+            "base_url still contains a placeholder host")
+    # Path segments, same口径 as load_config / the sentinel
+    # Worker / both entry forms: pchar charset only, an
+    # empty ("//") segment -- trailing slashes stripped
+    # first, so "/a//" is the "/a" prefix -- or a dot
+    # segment is refused.  Split each segment on "%2f"/"%5c"
+    # FIRST, then strip each piece's own ";params" (";" or
+    # "%3b", whichever first) and "%2e"-normalise before
+    # judging "."/"..": "/a/..;x", "/a/..%3bx", "/%2e%2e/b",
+    # "/a%2f..", "/..%5cb" and "/a;b%2f.." are refused -- a
+    # consumer decoding the separator before stripping
+    # params/resolving reads the last as "/a;b/.." ->
+    # "/a/..", so params in an earlier piece do not shield
+    # a later piece.  Near misses stay legal and are
+    # retained as spelled: "/;x", "/a/;..", "...;x",
+    # "..a;x", "a%2fb", a bare "/%2f" (empty pieces), and a
+    # dot inside its OWN piece's params ("/a;..%2fb",
+    # "/a%2f;..").  Bad percent-encoding is refused like
+    # the other forms.
+    if path and (not _URL_PATH_RE.fullmatch(path)
+                 or re.search(r"%(?![0-9A-Fa-f]{2})", path)):
+        raise PlatformUnknownError(
+            "base_url path must not contain \\, an empty "
+            "segment or bad percent-encoding")
+    stripped = path.rstrip("/")
+    if "//" in stripped:
+        raise PlatformUnknownError(
+            "base_url path must not contain \\, an empty "
+            "segment or bad percent-encoding")
+    for segment in stripped.split("/"):
+        for piece in re.split(r"%2[fF]|%5[cC]", segment):
+            head = re.split(r";|%3[bB]", piece, maxsplit=1)[0]
+            if head.lower().replace("%2e", ".") in (".", ".."):
+                raise PlatformUnknownError(
+                    "base_url path must not contain a dot "
+                    "segment (.;params / %2e / %2f / %5c "
+                    "spellings included)")
+    return base
+
+
+def _check_secret(value: str, what: str) -> str:
+    """Secrets: printable ASCII, no whitespace, not a placeholder."""
+    if (not value or _is_placeholder(value)
+            or any(ord(c) < 33 or ord(c) > 126 for c in value)):
+        raise PlatformUnknownError(
+            f"{what} is blank, a placeholder, or contains "
+            "whitespace/non-ASCII; refusing to run")
+    return value
+
+
+def _loads_json(body: str) -> Any:
+    """Strict JSON: duplicate keys, big ints, non-finite floats,
+    deep nesting and huge node counts are all unknown, never a
+    crash or a silently-truncated value."""
+    def _pairs(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise PlatformUnknownError(
+                    "duplicate JSON key in response; state unknown")
+            obj[k] = v
+        return obj
+    def _int(token):
+        if len(token.lstrip("-")) > 19:
+            raise PlatformUnknownError(
+                "oversized integer in response; state unknown")
+        return int(token)
+    def _float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise PlatformUnknownError(
+                "non-finite number in response; state unknown")
+        return value
+    def _const(token):
+        raise PlatformUnknownError(
+            f"non-standard JSON constant {token!r}; state unknown")
+    try:
+        parsed = json.loads(body, object_pairs_hook=_pairs,
+                            parse_int=_int, parse_float=_float,
+                            parse_constant=_const)
+    except PlatformUnknownError:
+        raise
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise PlatformUnknownError(
+            "malformed or too-deeply-nested JSON; state unknown") from exc
+    # Iterative depth/node audit (recursion here would reintroduce
+    # the crash the parser just survived).
+    stack = [(parsed, 0)]
+    nodes = 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if depth > 64 or nodes > 100_000:
+            raise PlatformUnknownError(
+                "response JSON too deep/large; state unknown")
+        if isinstance(node, dict):
+            stack.extend((v, depth + 1) for v in node.values())
+        elif isinstance(node, list):
+            stack.extend((v, depth + 1) for v in node)
+    return parsed
+
+
+def _close_response_quietly(response: Any) -> None:
+    """Best-effort socket shutdown so a watchdog-abandoned reader
+    thread unblocks instead of lingering on a dripping peer."""
+    try:
+        sock = response.fp.raw._sock  # type: ignore[attr-defined]
+        try:
+            sock.shutdown(2)  # SHUT_RDWR
+        except Exception:
+            pass
+        sock.close()
+    except Exception:
+        pass
+    try:
+        response.close()
+    except Exception:
+        pass
+
+
+def _run_before_deadline(fn: Callable[[], Any], deadline: float,
+                         what: str, on_timeout: Any = None) -> Any:
+    """Run ``fn`` in a daemon watchdog thread under an ABSOLUTE
+    deadline; raise unknown if it has not finished by then.
+
+    A socket timeout alone cannot bound a slow-drip peer: response
+    headers or a chunk-size line arriving one byte per (timeout-eps)
+    resets the per-recv timeout forever, pinning the keeper past
+    its logical-call deadline.  The watchdog frees the CALLER at
+    the deadline; the abandoned daemon thread's result is
+    discarded (for a mutating call the outcome is unknown, which
+    is exactly what the caller is told -- never retried blind).
+    ``on_timeout`` (e.g. closing the response socket) is invoked
+    best-effort to unblock the abandoned thread.
+    """
+    holder: dict = {}
+
+    def _run() -> None:
+        try:
+            holder["value"] = fn()
+        except BaseException as exc:  # re-raised in the caller thread
+            holder["error"] = exc
+
+    thread = threading.Thread(target=_run, daemon=True,
+                              name="adapter-deadline-watchdog")
+    thread.start()
+    thread.join(max(0.0, deadline - time.monotonic()))
+    if thread.is_alive():
+        if on_timeout is not None:
+            try:
+                on_timeout()
+            except Exception:
+                pass
+        raise PlatformUnknownError(
+            f"{what} exceeded absolute deadline (slow drip?); "
+            "state unknown")
+    if "error" in holder:
+        raise holder["error"]
+    return holder.get("value")
+
+
+
+def _open_before_deadline(opener: Any, request: Any, timeout: float,
+                          deadline: float, what: str) -> Any:
+    """Opener call (connect/TLS/request/response HEADERS) under the
+    same absolute deadline: slow-drip headers reset the socket
+    timeout per recv and would otherwise pin the keeper unbounded.
+    A response arriving after the deadline is closed and reported
+    unknown, never used."""
+    def _open() -> Any:
+        response = opener(request, timeout=timeout)
+        if time.monotonic() > deadline:
+            _close_response_quietly(response)
+            raise PlatformUnknownError(
+                f"{what} exceeded absolute deadline (slow drip?); "
+                "state unknown")
+        return response
+    return _run_before_deadline(_open, deadline, what)
+
+def _read_capped(response: Any, cap: int, deadline: float) -> bytes:
+    """Chunked read under ONE absolute deadline, watchdog-enforced.
+
+    Checking the deadline between chunks is not enough: a single
+    blocking read can drip a chunk-size line / trailer byte by
+    byte inside http.client, each recv resetting the socket
+    timeout.  The whole loop therefore runs under
+    :func:`_run_before_deadline`; on expiry the socket is shut
+    down and the caller gets unknown at the deadline, not whenever
+    the peer feels like finishing.
+    """
+    return _run_before_deadline(
+        lambda: _read_capped_inner(response, cap, deadline), deadline,
+        "response read",
+        on_timeout=lambda: _close_response_quietly(response))
+
+
+def _read_capped_inner(response: Any, cap: int, deadline: float) -> bytes:
+    chunks = []
+    total = 0
+    read1 = getattr(response, "read1", None)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise PlatformUnknownError(
+                "response read exceeded deadline (slow drip?); "
+                "state unknown")
+        # Best effort: shrink the socket timeout to the remaining
+        # budget so a single blocking read cannot overrun either.
+        try:
+            sock = response.fp.raw._sock  # type: ignore[attr-defined]
+            sock.settimeout(max(remaining, 0.001))
+        except Exception:
+            pass
+        chunk = read1(65_536) if callable(read1) else response.read(65_536)
+        if chunk is None:
+            raise PlatformUnknownError("response read returned None; state unknown")
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8", "replace")
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > cap:
+            raise PlatformUnknownError("response too large; state unknown")
+        chunks.append(chunk)
+    if time.monotonic() > deadline:
+        raise PlatformUnknownError(
+            "response read exceeded deadline (slow drip?); state unknown")
+    return b"".join(chunks)
+
+
+def _backoff_wait(attempt: int, retry_after: float) -> float:
+    """Exponential backoff + jitter (429 thundering herd), never
+    shorter than a server-provided Retry-After."""
+    base = 2.0 ** (attempt - 1)
+    jittered = base + random.uniform(0, min(1.0, base * 0.5))
+    return min(max(jittered, retry_after), 30.0)
+
+
+def _is_false_like(value: Any) -> bool:
+    return (value is False or value is None
+            or (isinstance(value, (int, float))
+                and not isinstance(value, bool) and value == 0)
+            or (isinstance(value, str)
+                and value.strip().lower() in ("false", "0")))
+
+
+def _check_ok_payload(payload: Any) -> None:
+    """A 2xx body saying ok:false / success:"False" ANYWHERE --
+    nested wrapper, list element, any depth -- is a failure the
+    provider reported in-band; never treat it as applied.
+    Iterative scan (payload depth/node count already capped by
+    _loads_json; the cap here also covers direct callers)."""
+    if payload is False or (isinstance(payload, str)
+                             and _is_false_like(payload)):
+        raise PlatformUnknownError(
+            "provider returned false on 2xx; state unknown")
+    stack = [payload]
+    nodes = 0
+    while stack:
+        node = stack.pop()
+        nodes += 1
+        if nodes > 100_000:
+            raise PlatformUnknownError(
+                "response payload too large to audit; state unknown")
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("ok", "success") and _is_false_like(value):
+                    raise PlatformUnknownError(
+                        f"provider returned {key}=false on 2xx; "
+                        "state unknown")
+                stack.append(value)
+        elif isinstance(node, (list, tuple)):
+            stack.extend(node)
+
+
+_WRAPPER_KEYS = ("machine", "data", "result")
+
+
+def _wrapper_layers(payload: Any) -> list:
+    """Root plus EVERY dict reachable through machine/data/result
+    wrappers -- all branches, any depth, list-of-dicts included.
+
+    Checking only the first wrapper (the old behaviour) lets a
+    second wrapper contradict it unseen: {"status":"running",
+    "data":{"status":"down"}} or {"data":{...},"result":{...}}
+    disagreeing must be unknown, never first-one-wins.  A wrapper
+    key holding a scalar is malformed evidence: unknown."""
+    if not isinstance(payload, dict):
+        raise PlatformUnknownError("unexpected payload shape; state unknown")
+    layers = []
+    seen = set()
+    stack = [payload]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if len(seen) > 10_000:
+            raise PlatformUnknownError(
+                "too many wrapper layers; state unknown")
+        layers.append(node)
+        for key in _WRAPPER_KEYS:
+            if key not in node or node[key] is None:
+                continue
+            value = node[key]
+            if isinstance(value, dict):
+                stack.append(value)
+            elif isinstance(value, list):
+                for item in value:
+                    if not isinstance(item, dict):
+                        raise PlatformUnknownError(
+                            f"wrapper {key!r} list holds a non-object; "
+                            "state unknown")
+                    stack.append(item)
+            else:
+                raise PlatformUnknownError(
+                    f"wrapper {key!r} is not an object; state unknown")
+    return layers
+
+def _check_id_fields(node: Any, machine_id: str) -> None:
+    """Any id field present must be a string naming THIS machine;
+    nested/non-string ids are unknown, not ignored."""
+    if not isinstance(node, dict):
+        return
+    for id_field in ("id", "machine_id", "machineId"):
+        if id_field in node and node[id_field] is not None:
+            named = node[id_field]
+            if not isinstance(named, str) or not named or named != machine_id:
+                raise PlatformUnknownError(
+                    f"payload id {named!r} is not {machine_id!r}; state unknown")
 
 def _require_env(name: str) -> str:
     value = os.environ.get(name, "").strip()
@@ -242,60 +763,73 @@ class InstaBoxAdapter:
     ) -> None:
         # Explicit arguments win (tests); otherwise environment only.
         # Explicit "" is a config error, not "use the env instead".
-        self._base = (api_base if api_base is not None
-                      else _require_env("INSTABOX_API_BASE")).strip().rstrip("/")
-        _parts = urllib.parse.urlsplit(self._base)
-        if (_parts.scheme != "https" or not _parts.hostname
-                or _parts.username or _parts.password
-                or "@" in _parts.netloc or "?" in self._base or "#" in self._base
-                or _parts.query or _parts.fragment):
-            raise PlatformUnknownError(
-                "INSTABOX_API_BASE must be https://host[/path] with no "
-                "userinfo/query/fragment (fail-closed)")
+        raw_base = (api_base if api_base is not None
+                    else _require_env("INSTABOX_API_BASE"))
+        if not isinstance(raw_base, str) or not raw_base.strip():
+            raise PlatformUnknownError("api_base is blank (fail-closed)")
+        self._base = raw_base.strip().rstrip("/")
         if _is_placeholder(self._base):
             raise PlatformUnknownError("api_base still contains a placeholder")
-        self._api_key = (api_key if api_key is not None
-                         else _require_env("INSTABOX_API_KEY")).strip()
-        if not self._api_key:
-            raise PlatformUnknownError("api_key is blank (fail-closed)")
-        if _is_placeholder(self._api_key):
-            raise PlatformUnknownError("api_key still contains a placeholder")
+        self._base = _validate_base_url(self._base, allow_http_loopback=False)
+        raw_key = (api_key if api_key is not None
+                   else _require_env("INSTABOX_API_KEY"))
+        if not isinstance(raw_key, str):
+            raise PlatformUnknownError("api_key must be a string (fail-closed)")
+        self._api_key = _check_secret(raw_key.strip(), "api_key")
         timeout = timeout_seconds
         if timeout is None:
             try:
                 timeout = float(os.environ.get("INSTABOX_TIMEOUT_SECONDS", "10"))
             except ValueError as exc:
                 raise PlatformUnknownError("INSTABOX_TIMEOUT_SECONDS is not a number") from exc
-        import math
-        if not math.isfinite(timeout):
-            raise PlatformUnknownError("timeout must be finite (fail-closed)")
-        self._timeout = min(max(timeout, 1.0), 30.0)
+        # Clamp to [1, 30] (documented cap), overflow-safely:
+        # math.isfinite(10**400) / float(10**400) raise
+        # OverflowError, so judge by comparison first -- a
+        # huge int/float clamps to the cap exactly like 31
+        # does, while nan/inf (env "nan"/"1e400") still fail
+        # closed instead of clamping into a real timeout.
+        if (isinstance(timeout, bool)
+                or not isinstance(timeout, (int, float))
+                or timeout != timeout
+                or timeout in (math.inf, -math.inf)):
+            raise PlatformUnknownError("timeout must be a finite number (fail-closed)")
+        self._timeout = (1.0 if timeout < 1.0
+                         else 30.0 if timeout > 30.0
+                         else float(timeout))
         attempts = max_attempts
         if attempts is None:
             try:
                 attempts = int(os.environ.get("INSTABOX_MAX_ATTEMPTS", "3"))
             except ValueError as exc:
                 raise PlatformUnknownError("INSTABOX_MAX_ATTEMPTS is not an integer") from exc
+        if isinstance(attempts, bool) or not isinstance(attempts, int):
+            raise PlatformUnknownError("max_attempts must be an integer (fail-closed)")
         # Hard cap: a keeper tick must never spin retrying while the
         # duty machine burns its run cap.
         self._max_attempts = min(max(attempts, 1), 3)
-        self._opener = opener or urllib.request.build_opener(_NoRedirect()).open
+        self._opener = opener or urllib.request.build_opener(
+            _NoRedirect(), urllib.request.ProxyHandler({})).open  # no env proxy
         self._sleep = sleep
         # Optional allowlist binding this client to its own account's
         # machines.  MultiAccountAdapter always sets it, so even a
         # direct call on the wrong account's client is rejected before
         # any network traffic -- a machine id is never presented to a
-        # key that does not own it.
+        # key that does not own it.  Type-strict: a bare string would
+        # iterate into single-character "ids", ints would be coerced.
         if allowed_machine_ids is None:
             self._allowed: Optional[frozenset] = None
         else:
-            allowed = frozenset(_valid_machine_id(str(mid).strip())
-                                for mid in allowed_machine_ids if str(mid).strip())
-            if not allowed:
+            if (isinstance(allowed_machine_ids, (str, bytes))
+                    or not isinstance(allowed_machine_ids,
+                                      (list, tuple, set, frozenset))):
                 raise PlatformUnknownError(
-                    "allowed_machine_ids is empty; refusing to run (fail-closed)"
-                )
-            self._allowed = allowed
+                    "allowed_machine_ids must be a list of machine ids")
+            ids = [_valid_machine_id(mid) for mid in allowed_machine_ids]
+            if not ids or len(set(ids)) != len(ids):
+                raise PlatformUnknownError(
+                    "allowed_machine_ids is empty or has duplicates "
+                    "(fail-closed)")
+            self._allowed = frozenset(ids)
 
     def _check_allowed(self, machine_id: str) -> None:
         _valid_machine_id(machine_id)
@@ -324,7 +858,7 @@ class InstaBoxAdapter:
         deadline = time.monotonic() + min(self._timeout * 2 + 10.0, 45.0)
         for attempt in range(self._max_attempts):
             if attempt:
-                wait = min(max(2.0 ** (attempt - 1), retry_after), 30.0)
+                wait = _backoff_wait(attempt, retry_after)
                 if time.monotonic() + wait >= deadline:
                     break
                 self._sleep(wait)
@@ -344,18 +878,17 @@ class InstaBoxAdapter:
                 if idempotency_key:
                     request.add_header("Idempotency-Key", idempotency_key)
             try:
-                with self._opener(request, timeout=min(self._timeout, remaining)) as response:
+                with _open_before_deadline(
+                        self._opener, request,
+                        min(self._timeout, remaining), deadline,
+                        f"{method} {path} response headers") as response:
                     status = getattr(response, "status", None)
-                    if not isinstance(status, int):
+                    if isinstance(status, bool) or not isinstance(status, int):
                         raise PlatformUnknownError(
                             "response has no integer status; state unknown")
                     retry_after = _retry_after_seconds(getattr(response, 'headers', None))
-                    raw = response.read(1_000_001)
-                    if isinstance(raw, bytes) and len(raw) > 1_000_000:
-                        raise PlatformUnknownError("response too large; state unknown")
-                    body = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
-                    if len(body.encode("utf-8", "replace")) > 1_000_000:
-                        raise PlatformUnknownError("response too large; state unknown")
+                    raw = _read_capped(response, 1_000_000, deadline)
+                    body = raw.decode("utf-8", "replace")
             except urllib.error.HTTPError as exc:
                 status = exc.code
                 retry_after = _retry_after_seconds(getattr(exc, 'headers', None))
@@ -363,7 +896,8 @@ class InstaBoxAdapter:
                 # (it may contain account details) -- status only.
                 try:
                     if exc.fp:
-                        exc.read(65_536)
+                        _read_capped(exc, 65_536,
+                                     min(deadline, time.monotonic() + 2.0))
                 except Exception:
                     pass
                 finally:
@@ -395,21 +929,20 @@ class InstaBoxAdapter:
                     f"{method} {path} -> HTTP {status} (transient)"
                 )
                 continue
+            if status == 202:
+                # Accepted != applied; unknown, never assume success.
+                raise PlatformUnknownError(
+                    f"{method} {path} -> HTTP 202 (async, unconfirmed); "
+                    "state unknown")
             if not 200 <= status < 300:
                 raise PlatformUnknownError(
                     f"{method} {path} -> HTTP {status}; treating state as unknown"
                 )
             if not body.strip():
                 return None
-            def _reject_constant(token: str) -> Any:
-                raise PlatformUnknownError(
-                    f"non-standard JSON constant {token!r}; state unknown")
-            try:
-                return json.loads(body, parse_constant=_reject_constant)
-            except json.JSONDecodeError as exc:
-                raise PlatformUnknownError(
-                    f"{method} {path} returned malformed JSON; state unknown"
-                ) from exc
+            payload = _loads_json(body)
+            _check_ok_payload(payload)
+            return payload
         raise PlatformUnknownError(
             f"{method} {path} failed after {self._max_attempts} attempts; "
             "state unknown, touching nothing"
@@ -426,87 +959,119 @@ class InstaBoxAdapter:
 
     @staticmethod
     def _extract_state(payload: Any, machine_id: str) -> str:
-        # Accept a bare object, or a {"machine": {...}} / {"data": {...}}
-        # wrapper.  Anything else is unknown -- raise, do not guess.
-        node = payload
-        if isinstance(node, dict):
-            # Outer id must match too: {"id":"other","data":{...}}
-            # is not evidence about this machine.
-            for id_field in ("id", "machine_id", "machineId"):
-                named = node.get(id_field)
-                if isinstance(named, str) and named and named != machine_id:
-                    raise PlatformUnknownError(
-                        f"payload is for {named!r}, not {machine_id!r}; state unknown")
-            for wrapper in ("machine", "data", "result"):
-                if isinstance(node.get(wrapper), dict):
-                    node = node[wrapper]
-                    break
-        if not isinstance(node, dict):
+        # Accept a bare object, or machine/data/result wrappers --
+        # ALL branches at any depth (list-of-dicts included).
+        # Checking only the first wrapper let a second one
+        # contradict it unseen; disagreement below is unknown.
+        if not isinstance(payload, dict):
             raise PlatformUnknownError(
                 f"unexpected payload shape for {machine_id}; state unknown"
             )
-        # If the payload names a different machine, it is not evidence
-        # about this one (cache mix-up / wrong account): unknown.
-        for id_field in ("id", "machine_id", "machineId"):
-            named = node.get(id_field)
-            if isinstance(named, str) and named and named != machine_id:
-                raise PlatformUnknownError(
-                    f"payload is for {named!r}, not {machine_id!r}; state unknown")
-        # A future cooldown-until outranks a stale status word.
-        # Accept epoch seconds, epoch milliseconds, or ISO-8601 --
-        # mixing them up silently misreads cooldown by 1000x.
-        for field in ("cooldown_until", "cooldownUntil"):
-            value = node.get(field)
-            if value is None:
-                continue
-            import datetime
-            import math
-            if isinstance(value, bool):
-                raise PlatformUnknownError(
-                    f"invalid {field} type for {machine_id}; state unknown")
-            if isinstance(value, (int, float)):
-                if not math.isfinite(value):
-                    raise PlatformUnknownError(
-                        f"non-finite {field} for {machine_id}; state unknown")
-                ts = value / 1000.0 if value > 1e11 else float(value)
-            elif isinstance(value, str):
-                if not value.strip():
+        layers = _wrapper_layers(payload)
+        # Ids at every wrapper layer must be strings naming THIS
+        # machine (nested/non-string ids are unknown, not ignored).
+        for layer in layers:
+            _check_id_fields(layer, machine_id)
+        # ALL status-ish fields present (outer + inner, status /
+        # state / phase) must agree after alias mapping.  Picking
+        # the first and ignoring a contradictory second field is
+        # how a cooling machine gets read as running.
+        mapped = set()
+        raw_seen = False
+        for layer in layers:
+            for field in ("status", "state", "phase"):
+                if field not in layer or layer[field] is None:
                     continue
-                try:
-                    dt = datetime.datetime.fromisoformat(
-                        value.strip().replace("Z", "+00:00"))
-                except ValueError:
+                value = layer[field]
+                if not isinstance(value, str) or not value.strip():
                     raise PlatformUnknownError(
-                        f"unparseable {field} for {machine_id}; state unknown")
-                if dt.tzinfo is None:
-                    # Naive ISO would be read as host-local time;
-                    # guessing the zone misreads cooldown by hours.
+                        f"non-string {field} for {machine_id}; state unknown")
+                raw = value.strip().lower()
+                if raw not in _STATE_ALIASES:
                     raise PlatformUnknownError(
-                        f"timezone-naive {field} for {machine_id}; state unknown")
-                ts = dt.timestamp()
-            else:
-                raise PlatformUnknownError(
-                    f"unexpected {field} type for {machine_id}; state unknown")
-            if ts > time.time():
-                return "cooldown"
-        # desiredState=suspended with a non-running state word means
-        # manually suspended (reference platform shape).
-        desired = node.get("desiredState") or node.get("desired_state")
-        raw = None
-        for field in ("status", "state", "phase"):
-            if isinstance(node.get(field), str) and node[field].strip():
-                raw = node[field].strip().lower()
-                break
-        if raw is None or raw not in _STATE_ALIASES:
+                        f"unrecognised status {raw!r} for {machine_id}; "
+                        "state unknown")
+                raw_seen = True
+                mapped.add(_STATE_ALIASES[raw])
+        if not raw_seen:
             raise PlatformUnknownError(
-                f"unrecognised status {raw!r} for {machine_id}; state unknown"
-            )
-        state = _STATE_ALIASES[raw]
-        # Never downgrade cooldown to suspended: keeper would try to
-        # resume a cooling machine (409 at best, clock alignment at
-        # worst) or skip the emergency cover it actually needs.
-        if (state not in ("running", "cooldown") and isinstance(desired, str)
-                and desired.strip().lower() == "suspended"):
+                f"no status field for {machine_id}; state unknown")
+        if len(mapped) > 1:
+            raise PlatformUnknownError(
+                f"contradictory status fields {sorted(mapped)} for "
+                f"{machine_id}; state unknown")
+        state = mapped.pop()
+        # Cooldown-until: epoch seconds, epoch milliseconds, or
+        # ISO-8601 -- mixing them up silently misreads cooldown by
+        # 1000x, so the magnitude must land in a plausible window
+        # around now; outside it the value is unknown, not a guess.
+        cooldown_ts = None
+        for layer in layers:
+            for field in ("cooldown_until", "cooldownUntil"):
+                value = layer.get(field)
+                if value is None:
+                    continue
+                if isinstance(value, bool):
+                    raise PlatformUnknownError(
+                        f"invalid {field} type for {machine_id}; state unknown")
+                if isinstance(value, (int, float)):
+                    if not math.isfinite(value):
+                        raise PlatformUnknownError(
+                            f"non-finite {field} for {machine_id}; state unknown")
+                    ts = value / 1000.0 if value > 1e11 else float(value)
+                elif isinstance(value, str):
+                    if not value.strip():
+                        continue
+                    import datetime
+                    try:
+                        dt = datetime.datetime.fromisoformat(
+                            value.strip().replace("Z", "+00:00"))
+                    except ValueError:
+                        raise PlatformUnknownError(
+                            f"unparseable {field} for {machine_id}; state unknown")
+                    if dt.tzinfo is None:
+                        # Naive ISO would be read as host-local time;
+                        # guessing the zone misreads cooldown by hours.
+                        raise PlatformUnknownError(
+                            f"timezone-naive {field} for {machine_id}; state unknown")
+                    ts = dt.timestamp()
+                else:
+                    raise PlatformUnknownError(
+                        f"unexpected {field} type for {machine_id}; state unknown")
+                now = time.time()
+                if not (now - 366 * 86400 <= ts <= now + 31 * 86400):
+                    raise PlatformUnknownError(
+                        f"{field} magnitude implausible for {machine_id} "
+                        "(unit mix-up?); state unknown")
+                if cooldown_ts is not None and abs(ts - cooldown_ts) > 1.0:
+                    raise PlatformUnknownError(
+                        f"contradictory cooldown fields for {machine_id}; "
+                        "state unknown")
+                cooldown_ts = ts
+        # desiredState=suspended with a non-running state word means
+        # manually suspended (reference platform shape) -- but it
+        # must never downgrade cooldown or down: keeper would try
+        # to resume a cooling/gone machine or skip emergency cover.
+        desired = None
+        for layer in layers:
+            for field in ("desiredState", "desired_state"):
+                if field in layer and layer[field] is not None:
+                    if not isinstance(layer[field], str):
+                        raise PlatformUnknownError(
+                            f"non-string {field} for {machine_id}; state unknown")
+                    value = layer[field].strip().lower()
+                    if desired is not None and value != desired:
+                        raise PlatformUnknownError(
+                            f"contradictory desiredState for {machine_id}; "
+                            "state unknown")
+                    desired = value
+        if state == "down":
+            return "down"
+        if cooldown_ts is not None and cooldown_ts > time.time():
+            return "cooldown"
+        if state == "suspended" or (
+                state not in ("running", "cooldown")
+                and desired == "suspended"):
             return "suspended"
         return state
 
@@ -597,9 +1162,16 @@ class MultiAccountAdapter:
             raise PlatformUnknownError(
                 "at least 2 machines must be mapped (fail-closed)"
             )
+        if not isinstance(accounts, dict) or not isinstance(machine_to_account, dict):
+            raise PlatformUnknownError(
+                "accounts/machine_to_account must be dicts (fail-closed)")
+        for label, client in accounts.items():
+            if not isinstance(label, str) or not isinstance(client, InstaBoxAdapter):
+                raise PlatformUnknownError(
+                    "accounts must map string labels to InstaBoxAdapter clients")
         for machine_id, label in machine_to_account.items():
             _valid_machine_id(machine_id)
-            if label not in accounts:
+            if not isinstance(label, str) or label not in accounts:
                 raise PlatformUnknownError(
                     f"machine {machine_id!r} maps to unconfigured "
                     f"account {label!r} (fail-closed)"

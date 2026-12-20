@@ -1,21 +1,61 @@
 # cron example (alternative to systemd): one keeper tick per minute.
 # Install as /etc/cron.d/tribox-keeper (note the user column) or
 # adapt for a user crontab by dropping the "keeper" user field.
-# Adjust the paths to where you cloned the kit.
+#
+# Setup, in order:
+#   1. useradd --system --home /var/lib/tribox-keeper keeper
+#      mkdir -p /etc/tribox /var/lib/tribox-keeper
+#      chown keeper:keeper /var/lib/tribox-keeper
+#   2. python3 examples/keeper_main.py --init \
+#        --config /etc/tribox/config.json --env-file /etc/tribox/keeper.env
+#      then fill in real machine ids/base_urls in the config, real
+#      keys in keeper.env, and a UNIQUE KEEPER_HOLDER_ID in
+#      keeper.env (one per keeper process/host -- never copy it).
+#      chmod 600 /etc/tribox/keeper.env; chown keeper /etc/tribox/keeper.env
+#   3. python3 examples/keeper_main.py --config /etc/tribox/config.json \
+#        --env-file /etc/tribox/keeper.env --check   # read-only verify
+#   4. touch /var/log/tribox-keeper.log
+#      chown keeper /var/log/tribox-keeper.log
+#      chmod 600 /var/log/tribox-keeper.log
+#      (logs carry real machine ids/states -- treat the log
+#      like config, never paste it publicly; see SECURITY.md)
+#      and add a logrotate entry for it (daily, rotate 14, compress,
+#      copytruncate) -- cron appends forever otherwise.
+#   5. If config entry.target_file is set, put it in the state dir
+#      (/var/lib/tribox-keeper/entry.json): that is the keeper
+#      user's writable, persistent directory.  A target_file in the
+#      repo/working dir or /etc/tribox is not writable by the keeper
+#      user and every push will fail; point the entry process at
+#      the same state-dir path.  entry.json is written 0640 by
+#      default and REWRITTEN atomically every push, so a one-off
+#      chgrp does not stick: make the state dir setgid to the
+#      entry process's group (chgrp <entry-group> + chmod g+s,
+#      group traversable), or run the entry as the keeper
+#      user -- do not widen it to 0644 to paper over groups.
+#   6. Install this file, watch the log in SHADOW mode first.
 #
 # SHADOW BY DEFAULT: --once without --execute only logs what the
-# keeper WOULD do.  After the shadow period (README suggests
-# 1-2 weeks with no divergence), open execution by appending
-# --execute to the keeper_main.py arguments below.
+# keeper WOULD do (no fence, no heartbeat, no entry push).  After
+# the shadow period (README suggests 1-2 weeks with no divergence),
+# open execution by appending --execute to the arguments below.
 #
 # flock -n prevents overlap when a tick runs long (slow platform
-# API): the overlapping invocation exits immediately instead of
-# racing.  The lock lives in the state dir, which the keeper user
-# owns (mkdir -p /var/lib/tribox-keeper && chown keeper:keeper it).
-#
-# Secrets: sourced from /etc/tribox/keeper.env (mode 600, plain
-# KEY=value lines, shell-safe values) -- never inline tokens in
-# the crontab.  Config: /etc/tribox/config.json (no secrets in it).
-* * * * * keeper /usr/bin/flock -n /var/lib/tribox-keeper/keeper.lock /bin/sh -c 'set -a; . /etc/tribox/keeper.env; set +a; exec /usr/bin/python3 /opt/tribox-anticooldown-kit/examples/keeper_main.py --config /etc/tribox/config.json --state-dir /var/lib/tribox-keeper --once' >> /var/log/tribox-keeper.log 2>&1
+# API -- skipped firings are fine, PAD absorbs them); timeout
+# bounds a hung tick.  300s covers the WORST tick, not the
+# typical one: a tick calls the platform API sequentially --
+# get_state per machine + resume/suspend actions + app-ready
+# probes, each up to that machine's provider.api_timeout_seconds
+# (keeper.api_timeout_seconds is only the default; cap 30s) --
+# plus up to 10s sentinel heartbeat + 10s entry webhook POSTs.
+# Worst tick ~= (N machines + ~3 actions/probes) x
+# max(api_timeout_seconds) + 20s.  Defaults (N=3, 10s): ~80s.
+# api_timeout raised to the 30s cap with N=5: ~260s.  If your
+# N x api_timeout product is larger, raise timeout by the same
+# formula -- a tick killed mid-handover (after resume, before
+# suspend/entry push) is recoverable but must not be routine.
+# Secrets are loaded by the
+# keeper itself via --env-file (parsed as data) -- do NOT source
+# the env file in shell, and never inline tokens in the crontab.
+* * * * * keeper /usr/bin/flock -n /var/lib/tribox-keeper/keeper.lock /usr/bin/timeout 300 /usr/bin/python3 /opt/tribox-anticooldown-ready/examples/keeper_main.py --config /etc/tribox/config.json --env-file /etc/tribox/keeper.env --state-dir /var/lib/tribox-keeper --once >> /var/log/tribox-keeper.log 2>&1
 # To EXECUTE for real after shadow acceptance, use instead:
-# * * * * * keeper /usr/bin/flock -n /var/lib/tribox-keeper/keeper.lock /bin/sh -c 'set -a; . /etc/tribox/keeper.env; set +a; exec /usr/bin/python3 /opt/tribox-anticooldown-kit/examples/keeper_main.py --config /etc/tribox/config.json --state-dir /var/lib/tribox-keeper --once --execute' >> /var/log/tribox-keeper.log 2>&1
+# * * * * * keeper /usr/bin/flock -n /var/lib/tribox-keeper/keeper.lock /usr/bin/timeout 300 /usr/bin/python3 /opt/tribox-anticooldown-ready/examples/keeper_main.py --config /etc/tribox/config.json --env-file /etc/tribox/keeper.env --state-dir /var/lib/tribox-keeper --once --execute >> /var/log/tribox-keeper.log 2>&1

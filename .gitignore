@@ -1,31 +1,82 @@
-# Secrets and local config -- never commit these
+# Secrets and local config -- never commit these.
+# *.env / *.env.* catch named env files too (keeper.env,
+# keeper.env.local, ...), not just a bare .env; the *.env.example
+# templates stay tracked (exceptions must come AFTER the broad
+# patterns above them).
 .env
 .env.*
+*.env
+*.env.*
 !.env.example
+!*.env.example
 config.json
+*.local
+*.local.json
 *.key
 *.pem
 *secret*
 *credential*
 *token*
 
-# Runtime data and logs
+# Generated configs carrying real machine ids / baseUrls
+# (resting-machine direct links included): --generate-sentinel
+# writes wrangler.toml, entry_proxy --init writes entry-config/.
+# The tracked templates are wrangler.toml.example /
+# config.example.json -- these patterns do not match them.
+wrangler.toml
+.wrangler/
+entry-config/
+
+# Runtime state and logs.  .keeper-state/ is the DEFAULT state
+# dir: fence/entry/handover state plus duty targets with real
+# baseUrls.  entry.json/.entry-floor.json are the entry target
+# and entry floor state when placed outside the state dir.
+# Every keeper state FILENAME is listed bare (no slash), so it
+# is ignored at ANY depth: a non-default --state-dir inside
+# the repo (./state/, ./data/state/, ...) is covered too.
+# WARNING: that covers only these known names.  A state dir /
+# target_file / config under a CUSTOM name inside the repo is
+# NOT magically ignored -- keep runtime state outside the
+# repo, or check `git status` / `git check-ignore <path>`
+# before every commit.  Same for generated files renamed
+# away from wrangler.toml / entry-config/.
+.keeper-state/
+entry.json
+.entry-floor.json
 data/
 *.log
 pending.json
 pending.json.corrupt.*
 *.corrupt.*
+keeper-state.json
+fence-state.json
+refresh-epoch.json
+fence.json
+keeper.json
+heartbeat-seq.json
+tick-counter.json
+duty-state.json
+entry-state.json
+entry-at.json
+serving-state.json
+handover-state.json
+startup-stats.json
+node-health.json
+tick.lock
+*.json.lock
+.*.tmp
+.*.bak-*
 
-# Python
+# Python / build artifacts
 __pycache__/
 *.pyc
 .venv/
+dist/
+build/
+*.egg-info/
 
 # Editors / OS
 .DS_Store
 .idea/
 .vscode/
 *.lock
-keeper-state.json
-fence-state.json
-refresh-epoch.json

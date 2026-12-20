@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tribox-anticooldown-kit"
+name = "tribox-anticooldown-ready"
 version = "0.1.0"
 description = "Anti-cooldown rotation kit for free-tier hosts: phase-staggered duty rotation, Fail-Closed keeper, external sentinel"
 readme = "README.md"

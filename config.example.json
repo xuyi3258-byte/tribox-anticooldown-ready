@@ -1,73 +1,144 @@
 {
-  "_comment": "Copy to config.json and replace every placeholder. Never put credentials in this file: secrets come from environment variables only.",
+  "_comment": "Copy to config.json and replace every placeholder. Never put credentials in this file: secrets come from environment variables only (config only NAMES the env vars).",
+  "_cooldown_comment": "cooldown_minutes is the fleet planning scalar; cooldown_tier_minutes optionally lists escalating cooldowns (example platform approx 5-20/60-75/120-135, planning uses the worst tier). A per-machine provider.cooldown_minutes overrides upward: planning uses the WORST node's cooldown. Verify against your platforms.",
+  "_coordinator_comment": "Optional: a FOURTH machine may be added with role=coordinator for heavy background work (refreshes/backups inside the coordinator safe window, see pad_skip.guard_minutes). A coordinator never serves traffic, is not in the rotation, needs no provider block unless the keeper must wake it, and is NOT a substitute for a third service machine: with only 2 service machines the resting window is much tighter. This example fleet is 3 service machines and no coordinator.",
+  "_dead_config_comment": "Every key here is wired or annotated: run_cap_tiers/cooldown_tier_minutes feed scheduler feasibility (cooldown scalar = worst tier); guard_minutes feeds coordinator_deploy_window; keeper.api_timeout_seconds is the default provider API timeout; per-machine provider.* and handover.* drive the cross-cloud handover state machine. Nothing is decorative.",
+  "_machines_comment": "All three machines are role=service and rotate. account is the ACCOUNT_<LABEL> env prefix owning the machine. Each machine has its OWN provider block: type (instabox/generic_http), credential env names, state_map, readiness endpoint and timeouts -- machines may live on different clouds. provider.run_cap_minutes is that node's continuous-run cap; rotation is planned by the WEAKEST node (minimum cap), so one short-cap node shortens every shift instead of drifting phases.",
+  "_run_cap_tiers_comment": "continuous-run cap ladder (tier-up after cooldown); NOT cooldown durations",
   "cooldown_minutes": 60,
+  "cooldown_tier_minutes": [
+    15,
+    75,
+    135
+  ],
+  "entry": {
+    "_comment": "Optional entry-layer duty push (file and/or https webhook), only once the serving machine is confirmed running (and, with handover enabled, app-ready and switch-verified). Per-channel retry until success; a failed entry switch never suspends the old machine. file_mode is the target_file permission (octal string, default 0640: entry process must share the file group or user; world-readable modes warn). token_env \"\" means the webhook needs no auth; otherwise the env token must be >=16 chars.",
+    "file_mode": "0640",
+    "target_file": "",
+    "token_env": "ENTRY_TOKEN",
+    "webhook_url": ""
+  },
+  "handover": {
+    "_comment": "Persisted handover state machine: PREPARE -> RESUME_NEXT -> WAIT_PROVIDER -> WAIT_APP_READY -> SWITCH_TRAFFIC -> VERIFY_ENTRY -> DRAIN_OLD -> SUSPEND_OLD -> COMPLETE. Traffic switches only when the incoming machine is provider-running AND its /readyz answers 2xx -- never by the shift clock alone. New-machine timeout: old machine keeps serving, node is fault-excluded for fault_exclude_minutes. Entry failure: old machine is not suspended. Keeper crash: resumes from the persisted phase. Startup durations (resume -> app-ready) are recorded per machine and widen prewarm dynamically (p95 + startup_margin_seconds).",
+    "drain_seconds": 30,
+    "enabled": true,
+    "entry_timeout_seconds": 120,
+    "fault_exclude_minutes": 60,
+    "startup_margin_seconds": 60
+  },
   "idle_pause_minutes": 30,
   "keeper": {
-    "_comment": "fail_closed must stay true: unknown API state means touch nothing.",
+    "_comment": "fail_closed must stay true: unknown API state means touch nothing. api_timeout_seconds is the default provider API timeout (per-machine provider.api_timeout_seconds overrides). max_consecutive_failures: run loop exits after this many failed ticks in a row so a supervisor can restart/alert.",
+    "_holder_id_comment": "Unique per keeper process/host (or --holder-id / KEEPER_HOLDER_ID env). Empty = hostname-derived fallback (shadow/check only: --execute refuses a non-explicit or placeholder holder id such as keeper-main-CHANGE-ME). Same holder restarting re-adopts its fence; two live keepers must never share a holder_id.",
     "api_timeout_seconds": 10,
     "fail_closed": true,
-    "tick_seconds": 60,
-    "suspend_after_minutes": 5
+    "holder_id": "",
+    "max_consecutive_failures": 5,
+    "suspend_after_minutes": 5,
+    "tick_seconds": 60
   },
   "machines": [
     {
       "account": "A",
       "base_url": "https://machine-a.example.com",
       "id": "machine-a",
+      "provider": {
+        "_comment": "Instabox-shaped API; key/base in ACCOUNT_A_API_KEY / ACCOUNT_A_API_BASE env vars.",
+        "api_base_env": "ACCOUNT_A_API_BASE",
+        "api_key_env": "ACCOUNT_A_API_KEY",
+        "api_timeout_seconds": 10,
+        "app_ready_required": true,
+        "app_ready_timeout_seconds": 300,
+        "cooldown_minutes": 60,
+        "poll_interval_seconds": 5,
+        "ready_path": "/readyz",
+        "ready_timeout_seconds": 300,
+        "run_cap_minutes": 120,
+        "type": "instabox"
+      },
       "role": "service"
     },
     {
       "account": "B",
       "base_url": "https://machine-b.example.com",
       "id": "machine-b",
+      "provider": {
+        "_comment": "Second account on the same provider shape; its higher cap does NOT lengthen shifts (weakest node wins).",
+        "api_base_env": "ACCOUNT_B_API_BASE",
+        "api_key_env": "ACCOUNT_B_API_KEY",
+        "api_timeout_seconds": 10,
+        "app_ready_required": true,
+        "app_ready_timeout_seconds": 300,
+        "cooldown_minutes": 60,
+        "poll_interval_seconds": 5,
+        "ready_path": "/readyz",
+        "ready_timeout_seconds": 300,
+        "run_cap_minutes": 240,
+        "type": "instabox"
+      },
       "role": "service"
     },
     {
       "account": "C",
       "base_url": "https://machine-c.example.com",
       "id": "machine-c",
-      "role": "coordinator"
+      "provider": {
+        "_comment": "A different cloud behind a generic HTTP API: own base/key env, auth header, paths, state vocabulary and longer timeouts. state_map is provider word -> keeper state; verify every word against that provider's docs, unknown words fail closed. Async HTTP 202 on resume/start is treated as accepted-then-polled, not as ready.",
+        "api_base_env": "CLOUD_C_API_BASE",
+        "api_key_env": "CLOUD_C_API_KEY",
+        "api_timeout_seconds": 15,
+        "app_ready_required": true,
+        "app_ready_timeout_seconds": 600,
+        "auth_header": "Authorization",
+        "auth_prefix": "Bearer ",
+        "cooldown_minutes": 75,
+        "paths": {
+          "get_state": "/v1/machines/{machine_id}",
+          "resume": "/v1/machines/{machine_id}/resume",
+          "start": "/v1/machines/{machine_id}/start",
+          "suspend": "/v1/machines/{machine_id}/suspend"
+        },
+        "poll_interval_seconds": 10,
+        "ready_path": "/readyz",
+        "ready_timeout_seconds": 600,
+        "run_cap_minutes": 120,
+        "state_field": "status",
+        "state_map": {
+          "COOLING": "cooldown",
+          "PAUSED": "suspended",
+          "RUNNING": "running",
+          "STOPPED": "down"
+        },
+        "type": "generic_http"
+      },
+      "role": "service"
     }
   ],
-  "_machines_comment": "account is the ACCOUNT_<LABEL> env prefix owning this machine (one provider account per machine is the usual free-tier shape); API keys come from environment variables only, never this file.",
   "pad_skip": {
-    "_comment": "pad_minutes: hand over this long before the run cap. guard_minutes: coordinator heavy work only in the middle of a shift, this far from either handover.",
+    "_comment": "pad_minutes: PAD, hand over this long before the run cap (not activity padding/probing). guard_minutes: coordinator heavy-work safe-window guard, used by scheduler coordinator_deploy_window(), not by the keeper tick.",
     "guard_minutes": 45,
     "pad_minutes": 15
   },
-  "prewarm_minutes": 5,
-  "run_cap_minutes": 120,
-  "sentinel": {
-    "_comment": "Token is read from the SENTINEL_TOKEN environment variable / secret binding, never from this file. SENTINEL_MODE=probe_only (default: no provider credential, records needsWake) or wake (implement wakeMachine, credential only as a Worker secret).",
-    "base_url": "https://sentinel.example.com",
-    "enabled": false,
-    "token_env": "SENTINEL_TOKEN"
+  "platform": {
+    "_comment": "Fleet-wide provider DEFAULTS only: a machine's own provider block overrides these per key. type here is the default for machines without provider.type; mixed fleets set type per machine.",
+    "type": "instabox"
   },
-  "shift_minutes": 180,
+  "prewarm_minutes": 5,
+  "rotation": {
+    "_comment": "--init sets to now (epoch seconds). 0 = placeholder (deterministic but arbitrary phase, keeper warns). Duty rotates every effective shift from this anchor; effective shift is planned by the weakest node's run cap.",
+    "anchor_epoch": 0
+  },
+  "run_cap_minutes": 120,
   "run_cap_tiers": [
     120,
     240,
     480
   ],
-  "_run_cap_tiers_comment": "continuous-run cap ladder (tier-up after cooldown); NOT cooldown durations",
-  "cooldown_tier_minutes": [
-    15,
-    75,
-    135
-  ],
-  "_cooldown_comment": "cooldown_minutes is the planning scalar; cooldown_tier_minutes optionally lists escalating cooldowns (example platform approx 5-20/60-75/120-135, planning uses the worst tier). Verify against your platform.",
-  "platform": {
-    "type": "instabox",
-    "_comment": "instabox or generic_http; generic_http paths/auth/state_map here, secrets in .env"
+  "sentinel": {
+    "_comment": "Token (>=16 chars, not a placeholder) is read from the SENTINEL_TOKEN env var / Worker secret, never this file; heartbeat sends it in the X-Sentinel-Token header. SENTINEL_MODE=probe_only (default) or wake. Generate the machine table with keeper_main.py --generate-sentinel wrangler.toml.",
+    "base_url": "https://sentinel.example.com",
+    "enabled": false,
+    "token_env": "SENTINEL_TOKEN"
   },
-  "rotation": {
-    "anchor_epoch": 0,
-    "_comment": "--init sets to now; duty rotates every effective shift from this anchor"
-  },
-  "entry": {
-    "target_file": "",
-    "webhook_url": "",
-    "token_env": "ENTRY_TOKEN",
-    "_comment": "optional entry-layer duty push (file and/or https webhook)"
-  }
+  "shift_minutes": 180
 }

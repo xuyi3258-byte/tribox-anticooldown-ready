@@ -15,15 +15,44 @@
 - 密钥只存 env / secret 绑定 / keeper 宿主的受限文件（600 权限），
   永不进配置文件、代码、仓库、聊天记录。`.gitignore` 只是防线之一，
   提交前自己 grep 一遍真实机器 ID / 域名 / token 特征串。
+- 宿主环境变量与 `.env` 文件同名时宿主优先，但**不一致不
+  静默**：holder/密钥/API base/机器 ID 映射同名不同值直接
+  启动报错（只点名不打值，删掉一边定义；占位行也算一边），
+  其他名字醒目警告后宿主胜出。别让旧宿主变量悄悄压过刚
+  轮换的 `.env` 密钥。
 
-## 日志脱敏
+## 日志含什么、不含什么（按敏感文件保管）
 
-- 日志不打印完整 token、真实机器 ID、机器直连 URL；需要关联时
-  用占位标签（machine-a）或不可逆短哈希。
-- token 不走 URL query（URL 会进访问日志与浏览器历史），只走请求头。
-- 公开仓库跑调度时（GitHub Actions），日志与配置格外小心：
-  Secrets 不回显、workflow 只在默认分支运行、注意公开仓库定时
-  workflow 连续 60 天无 commit 会被自动停用。
+口径与代码一致，不假装脱敏：
+
+- **不打印**完整 token/密钥，token 不走 URL query（URL 会进
+  访问日志与浏览器历史），只走请求头；机器直连 URL
+  （`base_url`）不进 keeper 日志行。
+- **会打印真实机器 ID**：tick 日志（duty/serving/states/plan）、
+  handover 日志、`--once`/`--check` 的 JSON 输出都带真实机器
+  ID 与各机状态——运维对照平台控制台、监控解析 `api_ok`
+  都靠它，脱敏成短哈希反而没法对账。所以**日志按
+  `config.json` 同级敏感文件保管**：cron 日志文件 0600、
+  journald/Docker 日志只给运维看、贴 issue/聊天求助前先
+  把机器 ID 与状态行删掉或打码，绝不整段公开贴。
+- **公开仓库的 GitHub Actions 日志是公开的**：任何人都能读
+  workflow 运行日志，机器 ID、各机状态、交班时刻（即哪台
+  在休息、休息多久）会全部暴露，等于把休息机名单和作息
+  送给爬虫。**不要在公开仓库跑 keeper**；要用 Actions 就
+  用私有仓库（日志仍按敏感文件保管，Secrets 不回显、
+  workflow 只在默认分支运行），并注意公开/私有仓库定时
+  workflow 连续 60 天无 commit 会被自动停用。把机器 ID
+  注册成 Secret 靠平台打码也不够：状态与时序仍在日志里。
+- 含直链的生成文件同理收紧：`--init` 的 `config.json` 与
+  `--generate-sentinel` 的 `wrangler.toml` 生成即 0600，
+  entry 生成配置与 `entry.target_file`（默认 0640）只给
+  入口进程的组读；keeper 以别的用户跑时 `chown` 给它
+  （entry 目标文件每 tick 原子重写，组靠 state 目录
+  setgid 继承），不要靠放宽权限解决属主不一致。
+  `.gitignore` 已按文件名在任意深度排除全部 keeper 状态
+  文件，非默认 `--state-dir` 放在仓库里也覆盖；但自定义
+  文件名的状态/配置不在名单内，状态目录尽量放仓库外，
+  提交前 `git status` 自己再看一遍。
 
 ## 密钥轮换与泄露处置
 

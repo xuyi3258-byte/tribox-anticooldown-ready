@@ -3,10 +3,18 @@
 #
 #   sh examples/deploy/deploy-sentinel.sh
 #
+# Prerequisites, in order:
+#   1. fill config.json with real machine ids/base_urls;
+#   2. generate the sentinel machine table from it (single source):
+#        python3 examples/keeper_main.py --config config.json \
+#          --generate-sentinel wrangler.toml
+#      (regenerate with --force after config changes);
+#   3. create the KV namespace and paste its id into wrangler.toml.
+#
 # What it does, in order:
 #   1. checks wrangler is available (override with WRANGLER=...);
-#   2. if wrangler.toml is missing, copies the example template to
-#      the repo root and stops so you can fill in the KV id;
+#   2. refuses to deploy unless wrangler.toml contains a generated
+#      SENTINEL_MACHINES_JSON with no placeholder machines;
 #   3. if the KV namespace id is still the placeholder, offers to
 #      run `wrangler kv namespace create SENTINEL_KV` and stops so
 #      you can paste the printed id into wrangler.toml;
@@ -63,12 +71,32 @@ if [ ! -f sentinel/worker.js ]; then
 fi
 
 if [ ! -f wrangler.toml ]; then
-  cp examples/deploy/wrangler.toml.example wrangler.toml
-  echo "Created wrangler.toml from examples/deploy/wrangler.toml.example."
-  echo "Next: create the KV namespace and paste its id into wrangler.toml:"
-  echo "  $WRANGLER kv namespace create SENTINEL_KV"
-  echo "Then re-run this script.  (wrangler.toml is yours; do not put"
-  echo "any token or provider credential in it.)"
+  echo "error: wrangler.toml not found.  Generate it from config.json" >&2
+  echo "(the machine table must come from config, not a hand copy):" >&2
+  echo "  python3 examples/keeper_main.py --config config.json \\" >&2
+  echo "    --generate-sentinel wrangler.toml" >&2
+  echo "Then create the KV namespace, paste its id in, and re-run." >&2
+  exit 1
+fi
+
+# The machine table must be the generated one: present, non-empty,
+# and free of placeholder machines/tokens.
+if ! grep -q 'SENTINEL_MACHINES_JSON' wrangler.toml; then
+  echo "error: wrangler.toml has no SENTINEL_MACHINES_JSON." >&2
+  echo "Generate it from config.json first:" >&2
+  echo "  python3 examples/keeper_main.py --config config.json \\" >&2
+  echo "    --generate-sentinel wrangler.toml --force" >&2
+  exit 1
+fi
+if grep -Eq "SENTINEL_MACHINES_JSON[[:space:]]*=[[:space:]]*'''[[:space:]]*\[\][[:space:]]*'''" wrangler.toml; then
+  echo "error: SENTINEL_MACHINES_JSON is the empty placeholder table." >&2
+  echo "Generate it from config.json (see above) and re-run." >&2
+  exit 1
+fi
+if grep -Eq 'example\.(com|org|net)|replace-me|machine-[a-z]\.example' wrangler.toml; then
+  echo "error: wrangler.toml still contains placeholder machines." >&2
+  echo "Fill real machine ids/base_urls in config.json, regenerate" >&2
+  echo "with --generate-sentinel wrangler.toml --force, and re-run." >&2
   exit 1
 fi
 

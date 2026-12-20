@@ -103,5 +103,79 @@ class PlanInvariantFuzz(unittest.TestCase):
             self.assertEqual(feas, sorted(feas), (kw, feas))
 
 
+class PlanCoverPadFuzz(unittest.TestCase):
+    def test_plan_cover_pad_fleet_invariants_random(self):
+        rng = random.Random(20261220)
+        ids = ["a", "b", "c", "d"]
+        for _ in range(3000):
+            states = {i: rng.choice(STATES) for i in ids}
+            duty = rng.choice(ids)
+            nxt = rng.choice(ids + [None])
+            prev = rng.choice(ids + [None])
+            k = Keeper(FakeClient(), prewarm_minutes=rng.choice([0, 5, 15]))
+            d = k.plan(
+                api_ok=True, states=states, duty_id=duty,
+                next_duty_id=nxt,
+                minutes_into_shift=rng.uniform(0, 200),
+                eff_duty=rng.choice([85, 105, 180]),
+                minutes_until_handover=rng.uniform(-30, 200),
+                prev_duty_id=prev,
+                minutes_since_handover=rng.choice([None, rng.uniform(0, 30)]),
+                fleet_ids=ids,
+                run_minutes={i: rng.uniform(0, 200) for i in ids},
+                run_cap_minutes=120,
+                pad_minutes=rng.choice([0, 15, 45]),
+            )
+            wakes = [x for x in d if x.action in ("resume", "start")]
+            self.assertLessEqual(len(wakes), 1, (states, duty, nxt, d))
+            for x in wakes:
+                self.assertIn(states.get(x.machine_id),
+                              ("suspended", "down"), (states, d))
+                self.assertNotEqual(
+                    x.machine_id, duty if x.action == "resume"
+                    and states.get(duty) == "running" else None)
+            for x in d:
+                if x.action == "suspend":
+                    self.assertNotEqual(x.machine_id, duty)
+                    self.assertEqual(states.get(x.machine_id), "running")
+
+    def test_execute_whitelist_single_wake_random(self):
+        rng = random.Random(99)
+        actions = ["probe", "resume", "suspend", "start", "none",
+                    "destroy", "reboot"]
+        for trial in range(500):
+            states = {m: rng.choice(
+                ["running", "suspended", "cooldown", "down"])
+                for m in "abcd"}
+            client = FakeClient()
+            client.states = dict(states)
+            # stateful fake local to this test
+            class Stateful:
+                def __init__(self, st):
+                    self.states = dict(st); self.calls = []
+                def get_state(self, m):
+                    return self.states.get(m, "suspended")
+                def resume(self, m):
+                    self.calls.append(("resume", m))
+                    self.states[m] = "running"
+                def start(self, m):
+                    self.calls.append(("start", m))
+                    self.states[m] = "running"
+                def suspend(self, m):
+                    self.calls.append(("suspend", m))
+                    self.states[m] = "suspended"
+            client = Stateful(states)
+            decisions = [KeeperDecision(rng.choice(actions),
+                                        rng.choice(list("abcd")),
+                                        "r")
+                         for _ in range(rng.randint(0, 6))]
+            out = Keeper(client).execute(decisions, api_ok=True,
+                                         tick_id=f"t{trial}")
+            wakes = [c for c in client.calls if c[0] in ("resume", "start")]
+            self.assertLessEqual(len(wakes), 1, (decisions, out))
+            for action, _m in client.calls:
+                self.assertIn(action, ("resume", "start", "suspend"))
+
+
 if __name__ == "__main__":
     unittest.main()

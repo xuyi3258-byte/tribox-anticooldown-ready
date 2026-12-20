@@ -1,26 +1,64 @@
-# Keep secrets and runtime state out of the image / build context.
-# The keeper reads config + state from the /data volume and secrets
-# from the environment at run time -- none of it belongs in a layer.
+# Keep secrets and runtime state out of the image / build context,
+# at ANY depth.  The keeper reads config + state from the /data
+# volume and secrets from the environment at run time -- none of it
+# belongs in a layer.  (config.example.json,
+# wrangler.toml.example and *.env.example are intentionally NOT
+# ignored: templates.  Named env files like keeper.env ARE.)
+# Mirrors .gitignore's generated-artifact list.
 .git
 .github
-.env
-.env.*
-config.json
-data/
-.keeper-state/
-*.key
-*.pem
-*secret*
-*credential*
-*token*
-*.log
+**/.env
+**/.env.*
+**/*.env
+**/*.env.*
+!**/.env.example
+!**/*.env.example
+**/config.json
+**/*.local
+**/*.local.json
+**/wrangler.toml
+**/.wrangler/
+**/entry-config/
+**/.keeper-state/
+**/entry.json
+**/.entry-floor.json
+**/data/
+**/pending.json
+**/*.corrupt.*
+**/keeper-state.json
+**/fence-state.json
+**/refresh-epoch.json
+**/fence.json
+**/keeper.json
+**/heartbeat-seq.json
+**/tick-counter.json
+**/duty-state.json
+**/entry-state.json
+**/entry-at.json
+**/serving-state.json
+**/handover-state.json
+**/startup-stats.json
+**/node-health.json
+**/tick.lock
+**/*.json.lock
+**/.*.tmp
+**/.*.bak-*
+**/*.key
+**/*.pem
+**/*secret*
+**/*credential*
+**/*token*
+**/*.log
 
 # Not needed inside the keeper image.
 tests/
 sim/
 sentinel/
 docs/
-__pycache__/
-*.pyc
+**/__pycache__/
+**/*.pyc
 .venv/
-.DS_Store
+**/.DS_Store
+**/dist/
+**/build/
+**/*.egg-info/

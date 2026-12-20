@@ -1,4 +1,11 @@
-"""Unit tests for examples/instabox_adapter.py (no network, fake opener)."""
+"""Unit tests for examples/instabox_adapter.py (no network, fake opener).
+
+Fake hosts that must be ACCEPTED use *.provider.internal (.internal
+is ICANN-reserved for private use, never delegated): RFC 2606
+example.*/.test hosts are rejected by the placeholder guard by
+design, so accepted-host fixtures cannot use them (the placeholder
+cases below still use api.invalid/api.test/api.example).
+"""
 
 import io
 import json
@@ -15,18 +22,28 @@ from instabox_adapter import (  # noqa: E402
     InstaBoxAdapter,
     MultiAccountAdapter,
     PlatformUnknownError,
+    _open_before_deadline,
+    _read_capped,
+    _run_before_deadline,
     adapter_from_env,
     machine_ids_from_env,
 )
 
 
 class FakeResponse:
-    def __init__(self, status, payload):
+    def __init__(self, status, payload, headers=None):
         self.status = status
+        self.headers = headers or {}
         self._body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        self._pos = 0
 
     def read(self, n=-1):
-        return self._body if n is None or n < 0 else self._body[:n]
+        if n is None or n < 0:
+            chunk, self._pos = self._body[self._pos:], len(self._body)
+        else:
+            chunk = self._body[self._pos:self._pos + n]
+            self._pos += len(chunk)
+        return chunk
 
     def __enter__(self):
         return self
@@ -45,11 +62,11 @@ def make_adapter(responses, **kwargs):
             raise item
         return item
 
+    kwargs.setdefault("sleep", lambda _s: None)
     adapter = InstaBoxAdapter(
-        api_base="https://api.invalid",
+        api_base="https://api.provider.internal",
         api_key="test-key-not-real",
         opener=opener,
-        sleep=lambda _s: None,
         **kwargs,
     )
     return adapter, calls
@@ -141,7 +158,7 @@ def make_multi(responses_by_label, **kwargs):
 
         return opener
 
-    env = {"INSTABOX_API_BASE": "https://api.invalid"}
+    env = {"INSTABOX_API_BASE": "https://api.provider.internal"}
     for label in responses_by_label:
         env[f"ACCOUNT_{label}_API_KEY"] = f"key-{label.lower()}-not-real"
         env[f"ACCOUNT_{label}_MACHINE_ID"] = f"machine-{label.lower()}"
@@ -230,7 +247,7 @@ class MultiAccountTests(unittest.TestCase):
     def test_mapping_missing_or_partial_config_fails_closed(self):
         # Key without machine id.
         with mock.patch.dict(os.environ, {
-            "INSTABOX_API_BASE": "https://api.invalid",
+            "INSTABOX_API_BASE": "https://api.provider.internal",
             "ACCOUNT_A_API_KEY": "key-a-not-real",
             "ACCOUNT_B_API_KEY": "key-b-not-real",
             "ACCOUNT_B_MACHINE_ID": "machine-b",
@@ -239,7 +256,7 @@ class MultiAccountTests(unittest.TestCase):
                 MultiAccountAdapter.from_env()
         # Same machine claimed by two accounts.
         with mock.patch.dict(os.environ, {
-            "INSTABOX_API_BASE": "https://api.invalid",
+            "INSTABOX_API_BASE": "https://api.provider.internal",
             "ACCOUNT_A_API_KEY": "key-a-not-real",
             "ACCOUNT_A_MACHINE_ID": "machine-x",
             "ACCOUNT_B_API_KEY": "key-b-not-real",
@@ -256,7 +273,7 @@ class MultiAccountTests(unittest.TestCase):
         # ACCOUNT_C_KEY is a typo for ACCOUNT_C_API_KEY: account C must
         # not be silently ignored while A/B start up.
         with mock.patch.dict(os.environ, {
-            "INSTABOX_API_BASE": "https://api.invalid",
+            "INSTABOX_API_BASE": "https://api.provider.internal",
             "ACCOUNT_A_API_KEY": "key-a-not-real",
             "ACCOUNT_A_MACHINE_ID": "machine-a",
             "ACCOUNT_B_API_KEY": "key-b-not-real",
@@ -290,10 +307,10 @@ class MultiAccountTests(unittest.TestCase):
             return opener
 
         with mock.patch.dict(os.environ, {
-            "INSTABOX_API_BASE": "https://shared.invalid",
+            "INSTABOX_API_BASE": "https://shared.provider.internal",
             "ACCOUNT_A_API_KEY": "key-a-not-real",
             "ACCOUNT_A_MACHINE_ID": "machine-a",
-            "ACCOUNT_A_API_BASE": "https://a-only.invalid",
+            "ACCOUNT_A_API_BASE": "https://a-only.provider.internal",
             "ACCOUNT_B_API_KEY": "key-b-not-real",
             "ACCOUNT_B_MACHINE_ID": "machine-b",
         }, clear=True):
@@ -301,12 +318,12 @@ class MultiAccountTests(unittest.TestCase):
                 opener_factory=factory, sleep=lambda _s: None
             )
         adapter.get_all_states()
-        self.assertTrue(seen["A"].startswith("https://a-only.invalid/"))
-        self.assertTrue(seen["B"].startswith("https://shared.invalid/"))
+        self.assertTrue(seen["A"].startswith("https://a-only.provider.internal/"))
+        self.assertTrue(seen["B"].startswith("https://shared.provider.internal/"))
 
     def test_adapter_from_env_prefers_multi_then_legacy(self):
         with mock.patch.dict(os.environ, {
-            "INSTABOX_API_BASE": "https://api.invalid",
+            "INSTABOX_API_BASE": "https://api.provider.internal",
             "ACCOUNT_A_API_KEY": "key-a-not-real",
             "ACCOUNT_A_MACHINE_ID": "machine-a",
             "ACCOUNT_B_API_KEY": "key-b-not-real",
@@ -314,7 +331,7 @@ class MultiAccountTests(unittest.TestCase):
         }, clear=True):
             self.assertIsInstance(adapter_from_env(), MultiAccountAdapter)
         with mock.patch.dict(os.environ, {
-            "INSTABOX_API_BASE": "https://api.invalid",
+            "INSTABOX_API_BASE": "https://api.provider.internal",
             "INSTABOX_API_KEY": "key-not-real",
             "INSTABOX_MACHINE_IDS": "machine-a,machine-b",
         }, clear=True):
@@ -330,21 +347,21 @@ class GeminiReviewTests(unittest.TestCase):
                 InstaBoxAdapter._extract_state({"status": word}, "machine-a")
 
     def test_placeholder_substring_does_not_kill_real_key(self):
-        a = InstaBoxAdapter(api_base="https://api.invalid",
+        a = InstaBoxAdapter(api_base="https://api.provider.internal",
                             api_key="sk-xxx-replace-123-not-real",
                             opener=lambda *a, **k: None, sleep=lambda _s: None)
         self.assertIsNotNone(a)
         with self.assertRaises(PlatformUnknownError):
-            InstaBoxAdapter(api_base="https://api.invalid", api_key="changeme",
+            InstaBoxAdapter(api_base="https://api.provider.internal", api_key="changeme",
                             opener=lambda *a, **k: None, sleep=lambda _s: None)
 
     def test_base_with_query_or_userinfo_rejected_and_nan_timeout(self):
-        for base in ("https://api.invalid/?x=1", "https://u:p@api.invalid", "https://api.invalid/#f"):
+        for base in ("https://api.provider.internal/?x=1", "https://u:p@api.provider.internal", "https://api.provider.internal/#f"):
             with self.assertRaises(PlatformUnknownError):
                 InstaBoxAdapter(api_base=base, api_key="k-not-real",
                                 opener=lambda *a, **k: None, sleep=lambda _s: None)
         with self.assertRaises(PlatformUnknownError):
-            InstaBoxAdapter(api_base="https://api.invalid", api_key="k-not-real",
+            InstaBoxAdapter(api_base="https://api.provider.internal", api_key="k-not-real",
                             timeout_seconds=float("nan"),
                             opener=lambda *a, **k: None, sleep=lambda _s: None)
 
@@ -356,7 +373,7 @@ class GeminiReviewTests(unittest.TestCase):
 
 class ReviewFixAdapterTests(unittest.TestCase):
     def _adapter(self, opener):
-        return InstaBoxAdapter(api_base="https://api.invalid", api_key="key-not-real",
+        return InstaBoxAdapter(api_base="https://api.provider.internal", api_key="key-not-real",
                                opener=opener, sleep=lambda _s: None)
     def test_http_exception_is_unknown_not_crash(self):
         import http.client
@@ -378,7 +395,7 @@ class ReviewFixAdapterTests(unittest.TestCase):
             InstaBoxAdapter(api_base="https://api.example.com", api_key="k",
                             opener=lambda *a, **k: None, sleep=lambda _s: None)
         with self.assertRaises(PlatformUnknownError):
-            InstaBoxAdapter(api_base="https://api.invalid", api_key="   ",
+            InstaBoxAdapter(api_base="https://api.provider.internal", api_key="   ",
                             opener=lambda *a, **k: None, sleep=lambda _s: None)
         a = self._adapter(lambda *x, **k: None)
         for bad in ("", " machine-a", "machine a", "x" * 200):
@@ -408,9 +425,9 @@ class Round6AdapterTests(unittest.TestCase):
                 {"id":"other","data":{"status":"running"}},"m")
     def test_explicit_empty_and_url_tricks_and_retry_after(self):
         for kw in ({"api_base":""}, dict([("api_"+"key","")]),
-                   {"api_base":"https://@api.invalid"},
-                   {"api_base":"https://api.invalid?"}):
-            args={"api_base":"https://api.invalid",("api_"+"key"):"k-test",
+                   {"api_base":"https://@api.provider.internal"},
+                   {"api_base":"https://api.provider.internal?"}):
+            args={"api_base":"https://api.provider.internal",("api_"+"key"):"k-test",
                   "opener":lambda *a,**k:None,"sleep":lambda _s:None}
             args.update(kw)
             with self.assertRaises(PlatformUnknownError):
@@ -427,5 +444,233 @@ class Round6AdapterTests(unittest.TestCase):
                 with self.assertRaises(PlatformUnknownError):
                     _account_labels_from_env()
 
+
+class Review5InstaboxTests(unittest.TestCase):
+    def test_nested_ok_false_string_false_unknown(self):
+        for payload in ({"ok": True, "data": {"success": False}},
+                        {"result": [{"ok": "False"}]},
+                        {"data": {"data": {"ok": " false "}}},
+                        {"machine": {"success": 0}}):
+            adapter, _ = make_adapter([FakeResponse(200, payload)])
+            with self.assertRaises(PlatformUnknownError, msg=str(payload)):
+                adapter.resume("machine-a")
+        adapter, _ = make_adapter([FakeResponse(
+            200, {"status": "running", "data": {"ok": "False"}})])
+        with self.assertRaises(PlatformUnknownError):
+            adapter.get_state("machine-a")
+
+    def test_multi_wrapper_state_contradiction_unknown(self):
+        ex = InstaBoxAdapter._extract_state
+        for payload in (
+                {"status": "running", "data": {"status": "paused"}},
+                {"data": {"status": "running"},
+                 "result": {"status": "down"}},
+                {"status": "running",
+                 "data": {"data": {"status": "paused"}}},
+                {"status": "running", "data": [{"status": "paused"}]},
+                {"machine": {"status": "running"},
+                 "data": {"status": "cooldown"}},
+                {"status": "running", "data": "paused"}):
+            with self.assertRaises(PlatformUnknownError, msg=str(payload)):
+                ex(payload, "machine-a")
+        self.assertEqual(ex({
+            "status": "running", "data": {"status": "running"},
+            "result": [{"state": "active"}]}, "machine-a"), "running")
+        adapter, _ = make_adapter([FakeResponse(200, {
+            "data": {"status": "running"},
+            "result": {"status": "paused"}})])
+        with self.assertRaises(PlatformUnknownError):
+            adapter.get_state("machine-a")
+
+    def test_watchdog_absolute_deadline_headers_and_chunk_size(self):
+        import time as _t
+        def slow_opener(request, timeout=None):
+            _t.sleep(0.6)
+            return FakeResponse(200, {"status": "running"})
+        start = _t.monotonic()
+        with self.assertRaises(PlatformUnknownError):
+            _open_before_deadline(slow_opener, object(), 10,
+                                  start + 0.05, "headers")
+        self.assertLess(_t.monotonic() - start, 0.35)
+        class ChunkSizeDrip:
+            def read1(self, n=-1):
+                _t.sleep(0.6)
+                return b"x"
+            def read(self, n=-1):
+                return self.read1(n)
+        start = _t.monotonic()
+        with self.assertRaises(PlatformUnknownError):
+            _read_capped(ChunkSizeDrip(), 1_000_000, start + 0.05)
+        self.assertLess(_t.monotonic() - start, 0.35)
+        self.assertEqual(
+            _run_before_deadline(lambda: 42, _t.monotonic() + 5, "x"), 42)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class AuditFixTests(unittest.TestCase):
+    def _adapter(self, responses, **kw):
+        return make_adapter(responses, **kw)
+
+    def test_slow_drip_read_deadline(self):
+        import time as _t
+        from instabox_adapter import _read_capped
+        class Drip:
+            def read(self, n=-1):
+                _t.sleep(0.02)
+                return b"x"
+        with self.assertRaises(PlatformUnknownError):
+            _read_capped(Drip(), 1_000_000, _t.monotonic() + 0.05)
+        # Chunked normal read still reassembles.
+        class Chunks:
+            def __init__(self): self.parts = [b'{"status":', b'"running"}', b""]
+            def read(self, n=-1): return self.parts.pop(0)
+        self.assertEqual(_read_capped(Chunks(), 1000, _t.monotonic() + 5),
+                         b'{"status":"running"}')
+
+    def test_mutating_ok_false_and_202_unknown(self):
+        for payload in ({"ok": False}, {"success": False}, {"ok": None}):
+            adapter, _ = self._adapter([FakeResponse(200, payload)])
+            with self.assertRaises(PlatformUnknownError):
+                adapter.resume("machine-a")
+        adapter, calls = self._adapter([FakeResponse(202, {"ok": True})] * 3)
+        with self.assertRaises(PlatformUnknownError):
+            adapter.resume("machine-a")
+        self.assertEqual(len(calls), 1)  # never blind-retry a 202
+        adapter, _ = self._adapter([FakeResponse(202, {"status": "running"})])
+        with self.assertRaises(PlatformUnknownError):
+            adapter.get_state("machine-a")
+
+    def test_down_not_downgraded_and_contradictions_unknown(self):
+        import time as _t
+        ex = InstaBoxAdapter._extract_state
+        self.assertEqual(ex({"status": "down", "desiredState": "suspended"}, "m"), "down")
+        self.assertEqual(ex({"status": "down", "cooldown_until": _t.time() + 600}, "m"), "down")
+        for payload in (
+            {"status": "running", "state": "paused"},
+            {"status": "running", "data": {"status": "down"}},
+            {"status": 3},
+            {"id": 123, "status": "running"},
+            {"data": {"id": {"nested": 1}, "status": "running"}},
+            {"machine": {"id": "other", "status": "running"}},
+            {"status": "running", "desiredState": 5},
+        ):
+            with self.assertRaises(PlatformUnknownError, msg=str(payload)):
+                ex(payload, "machine-a")
+
+    def test_cooldown_magnitude_window(self):
+        import time as _t
+        ex = InstaBoxAdapter._extract_state
+        for bad in (12345, _t.time() + 10 * 365 * 86400, _t.time() * 1e6,
+                    "2999-01-01T00:00:00+00:00", -5):
+            with self.assertRaises(PlatformUnknownError, msg=str(bad)):
+                ex({"status": "running", "cooldown_until": bad}, "m")
+        # Recently-expired cooldown is plausible: status stands.
+        self.assertEqual(ex({"status": "running",
+                             "cooldown_until": _t.time() - 600}, "m"), "running")
+        with self.assertRaises(PlatformUnknownError):  # contradictory pair
+            ex({"status": "suspended", "cooldown_until": _t.time() + 600,
+                "cooldownUntil": _t.time() + 7200}, "m")
+
+    def test_deep_bigint_duplicate_json_unknown(self):
+        deep = b'{"status":"running","x":' + b"[" * 300 + b"]" * 300 + b"}"
+        for body in (deep,
+                     b'{"status":"running","n":123456789012345678901234567890}',
+                     b'{"status":"running","status":"down"}',
+                     b'{"status":"running","n":1e999}'):
+            adapter, _ = self._adapter([FakeResponse(200, body)])
+            with self.assertRaises(PlatformUnknownError, msg=body[:40]):
+                adapter.get_state("machine-a")
+
+    def test_placeholder_unified_and_allowlist_types(self):
+        for key in ("${KEY}", "<your-key>", "your-key-123", "{{key}}"):
+            with self.assertRaises(PlatformUnknownError, msg=key):
+                InstaBoxAdapter(api_base="https://api.provider.internal", api_key=key,
+                                opener=lambda *a, **k: None, sleep=lambda _s: None)
+        for base in ("https://api.invalid", "https://api.test",
+                     "https://your-api.provider.internal", "https://api.example"):
+            with self.assertRaises(PlatformUnknownError, msg=base):
+                InstaBoxAdapter(api_base=base, api_key="k-not-real",
+                                opener=lambda *a, **k: None, sleep=lambda _s: None)
+        for allowed in ("machine-a", [123], [None], ["machine-a", "machine-a"],
+                        {"machine-a": 1}, 42):
+            with self.assertRaises(PlatformUnknownError, msg=str(allowed)):
+                InstaBoxAdapter(api_base="https://api.provider.internal",
+                                api_key="k-not-real", allowed_machine_ids=allowed,
+                                opener=lambda *a, **k: None, sleep=lambda _s: None)
+
+    def test_base_port_ipv6_and_secret_ascii(self):
+        for base in ("https://api.provider.internal:99999", "https://api.provider.internal:0",
+                     "https://[12345::1]", "https://api_host.provider.internal",
+                     "https://api.provider.internal:abc"):
+            with self.assertRaises(PlatformUnknownError, msg=base):
+                InstaBoxAdapter(api_base=base, api_key="k-not-real",
+                                opener=lambda *a, **k: None, sleep=lambda _s: None)
+        for base in ("https://[2001:db8::1]:8443", "https://127.0.0.1:8443"):
+            InstaBoxAdapter(api_base=base, api_key="k-not-real",
+                            opener=lambda *a, **k: None, sleep=lambda _s: None)
+        for key in ("kéy-not-real", "key with space", "key\tTabbed"):
+            with self.assertRaises(PlatformUnknownError, msg=key):
+                InstaBoxAdapter(api_base="https://api.provider.internal", api_key=key,
+                                opener=lambda *a, **k: None, sleep=lambda _s: None)
+
+    def test_machine_id_traversal_rejected(self):
+        adapter, calls = self._adapter([])
+        for bad in ("../machine-a", "..", ".", "a/b", "a\\b", "a..b"):
+            with self.assertRaises(PlatformUnknownError, msg=bad):
+                adapter.get_state(bad)
+        self.assertEqual(calls, [])
+
+    def test_no_env_proxy_and_429_jitter(self):
+        import urllib.request
+        with mock.patch.dict(os.environ,
+                             {"https_proxy": "http://127.0.0.1:9"}, clear=False):
+            adapter = InstaBoxAdapter(api_base="https://api.provider.internal",
+                                      api_key="k-not-real", sleep=lambda _s: None)
+        handlers = adapter._opener.__self__.handlers
+        self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler)
+                             for h in handlers))
+        waits = []
+        adapter, _ = make_adapter(
+            [FakeResponse(429, {}, headers={"Retry-After": "5"}),
+             FakeResponse(429, {}), FakeResponse(200, {"status": "running"})],
+            sleep=waits.append)
+        self.assertEqual(adapter.get_state("machine-a"), "running")
+        self.assertGreaterEqual(waits[0], 5.0)  # Retry-After honoured
+        self.assertTrue(2.0 <= waits[1] <= 3.0)  # backoff + jitter
+
+    def test_timeout_attempts_types(self):
+        for kw in ({"timeout_seconds": "10"}, {"timeout_seconds": True},
+                   {"timeout_seconds": float("nan")},
+                   {"timeout_seconds": float("inf")},
+                   {"max_attempts": 2.5}, {"max_attempts": "3"},
+                   {"max_attempts": True}):
+            with self.assertRaises(PlatformUnknownError, msg=str(kw)):
+                InstaBoxAdapter(api_base="https://api.provider.internal",
+                                api_key="k-not-real",
+                                opener=lambda *a, **k: None,
+                                sleep=lambda _s: None, **kw)
+
+    def test_giant_timeout_attempts_clamp_overflow_safe(self):
+        # Giant finite timeouts/attempts clamp to the caps
+        # (documented [1, 30] / [1, 3]) overflow-safely: a
+        # 400-digit int must not OverflowError in isfinite/
+        # float conversion on the way to the clamp.
+        for kw, want in (({"timeout_seconds": 10 ** 400}, 30.0),
+                         ({"timeout_seconds": 1e308}, 30.0),
+                         ({"timeout_seconds": -(10 ** 400)}, 1.0),
+                         ({"timeout_seconds": 0}, 1.0)):
+            adapter = InstaBoxAdapter(
+                api_base="https://api.provider.internal",
+                api_key="k-not-real",
+                opener=lambda *a, **k: None,
+                sleep=lambda _s: None, **kw)
+            self.assertEqual(adapter._timeout, want, kw)
+        adapter = InstaBoxAdapter(
+            api_base="https://api.provider.internal",
+            api_key="k-not-real",
+            opener=lambda *a, **k: None, sleep=lambda _s: None,
+            max_attempts=10 ** 400)
+        self.assertEqual(adapter._max_attempts, 3)

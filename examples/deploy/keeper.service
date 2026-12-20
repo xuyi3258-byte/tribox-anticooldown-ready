@@ -1,18 +1,49 @@
 # systemd unit example: run ONE keeper tick per timer firing.
-# Copy to /etc/systemd/system/keeper.service, adjust paths/user,
-# pair with keeper.timer, then:
-#   systemctl daemon-reload && systemctl enable --now keeper.timer
+#
+# Setup, in order:
+#   1. useradd --system --home /var/lib/tribox-keeper keeper
+#      mkdir -p /etc/tribox
+#   2. python3 examples/keeper_main.py --init \
+#        --config /etc/tribox/config.json --env-file /etc/tribox/keeper.env
+#      fill in real ids/keys + a UNIQUE KEEPER_HOLDER_ID in
+#      keeper.env (one per keeper process/host); chmod 600 it and
+#      chown keeper /etc/tribox/keeper.env
+#   3. keeper_main.py --config /etc/tribox/config.json \
+#        --env-file /etc/tribox/keeper.env --check   # read-only
+#   4. Copy this to /etc/systemd/system/keeper.service and
+#      keeper.timer next to it, adjust paths/user, then:
+#        systemctl daemon-reload && systemctl enable --now keeper.timer
+#      Logs: journalctl -u keeper.service -f (journald rotates).
 #
 # SHADOW BY DEFAULT: --once without --execute only logs what the
 # keeper WOULD do.  After the shadow period (README suggests
 # 1-2 weeks with no divergence), open execution by appending
 # --execute to ExecStart below.  Do not start with --execute.
 #
-# Secrets come from the EnvironmentFile (mode 600, owned by the
-# service user) -- never put tokens in this unit file.
+# Secrets come from keeper.env (mode 600, owned by the service
+# user), parsed by the keeper itself via --env-file below --
+# deliberately NOT systemd EnvironmentFile=: systemd's env
+# syntax (quoting/comment/expansion rules) differs from the
+# keeper .env parser, so one file would mean two different
+# secret values depending on the launcher.  One parser, one
+#口径, in every template (systemd/Docker/cron).  Never put
+# tokens in this unit file.
 # Config: /etc/tribox/config.json (copy config.example.json, fill
 # in; no secrets in it).  State: /var/lib/tribox-keeper (created
 # by StateDirectory= below).
+# Entry target: if config entry.target_file is set, it MUST live in
+# the state directory (e.g. /var/lib/tribox-keeper/entry.json) --
+# ProtectSystem=strict + ReadWritePaths below make that the only
+# writable place; a target_file in the repo/working dir or /etc
+# will fail every tick and the entry layer never gets a target.
+# Point the entry process at that same path (file is 0640 by
+# default and REWRITTEN atomically every push, so a one-off
+# chgrp does not stick: make the state dir setgid to the
+# entry process's group -- chgrp <entry-group> the dir,
+# chmod g+s, group traversable -- or run the entry as the
+# keeper user; do not widen it to 0644 to paper over groups).
+# config.json/keeper.env are 0600: chown
+# both to the keeper user if --init ran as root.
 [Unit]
 Description=tribox anti-cooldown keeper (one tick, shadow by default)
 After=network-online.target
@@ -22,16 +53,26 @@ Wants=network-online.target
 Type=oneshot
 User=keeper
 Group=keeper
-WorkingDirectory=/opt/tribox-anticooldown-kit
-EnvironmentFile=/etc/tribox/keeper.env
+WorkingDirectory=/opt/tribox-anticooldown-ready
 StateDirectory=tribox-keeper
 RuntimeDirectory=tribox-keeper
 # flock -n: if a previous tick is still running (slow platform
 # API), skip this one instead of overlapping two keepers.
-ExecStart=/usr/bin/flock -n /run/tribox-keeper/keeper.lock /usr/bin/python3 /opt/tribox-anticooldown-kit/examples/keeper_main.py --config /etc/tribox/config.json --state-dir /var/lib/tribox-keeper --once
+ExecStart=/usr/bin/flock -n /run/tribox-keeper/keeper.lock /usr/bin/python3 /opt/tribox-anticooldown-ready/examples/keeper_main.py --config /etc/tribox/config.json --env-file /etc/tribox/keeper.env --state-dir /var/lib/tribox-keeper --once
 # To EXECUTE for real after shadow acceptance, use instead:
-# ExecStart=/usr/bin/flock -n /run/tribox-keeper/keeper.lock /usr/bin/python3 /opt/tribox-anticooldown-kit/examples/keeper_main.py --config /etc/tribox/config.json --state-dir /var/lib/tribox-keeper --once --execute
-TimeoutStartSec=120
+# ExecStart=/usr/bin/flock -n /run/tribox-keeper/keeper.lock /usr/bin/python3 /opt/tribox-anticooldown-ready/examples/keeper_main.py --config /etc/tribox/config.json --env-file /etc/tribox/keeper.env --state-dir /var/lib/tribox-keeper --once --execute
+# 300s covers the WORST tick, not the typical one: sequential
+# platform calls (get_state per machine + resume/suspend +
+# app-ready probes, each up to provider.api_timeout_seconds,
+# cap 30s; keeper.api_timeout_seconds is only the default)
+# plus up to 10s heartbeat + 10s entry webhook POSTs.
+# Worst tick ~= (N + ~3) x max(api_timeout_seconds) + 20s:
+# defaults (N=3, 10s) ~80s; api_timeout=30s with N=5 ~260s.
+# Larger N x api_timeout: raise this by the same formula -- a
+# tick killed mid-handover is recoverable, never routine.
+# flock -n above skips firings while a long tick runs; PAD
+# absorbs the skipped minutes.
+TimeoutStartSec=300
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

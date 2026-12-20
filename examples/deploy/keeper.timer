@@ -1,6 +1,8 @@
 # systemd timer example: keeper tick every minute.
-# Copy to /etc/systemd/system/keeper.timer, then:
+# Setup: follow the steps in keeper.service first (config + .env +
+# --check), copy both units to /etc/systemd/system/, then:
 #   systemctl daemon-reload && systemctl enable --now keeper.timer
+#   systemctl list-timers keeper.timer   # verify it is armed
 [Unit]
 Description=Run tribox keeper every minute
 
