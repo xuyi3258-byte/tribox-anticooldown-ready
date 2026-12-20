@@ -25,7 +25,8 @@
   `handover_minutes >= shift_minutes` 仍报 feasible，
   现记入 problems；**行为变更**：交班时长不小于
   一个班长的参数组合现在判不可行）。README 顶部
-  与目录加生产教训链接。
+  与目录加生产教训链接。补跑测试确认：Python 849 项
+  OK（skipped=1）、sentinel 44/44、模拟 exit 0。
 
 - Gemini 审计轮（基于截断上传，逐条核实后修真问题）：fence
   resync CAS+耗尽告警、PendingQueue 损坏隔离告警+.corrupt
