@@ -500,6 +500,7 @@ src/scheduler.py      调度核心: 轮班/相位/eff duty/may_touch/fencing/pen
 src/keeper.py         Fail-Closed keeper + heartbeat 防假活
 src/runtime.py        开箱运行层: 轮班时钟/tick 循环/交班状态机/心跳与入口推送 (影子模式只读)
 src/provider_registry.py  每机 provider 注册表: 跨云各机独立类型/凭据 env 名/状态映射/就绪探针
+src/patrol.py         巡检/告警判定小件: 配置完整性/pending 对账/多签名告警去重/唤醒宽限/观测计数/stale 枚举 (纯函数, 未接入 keeper tick 与哨兵)
 examples/instabox_adapter.py  InstaBox 形状适配器示例 (env 配置, 部署前按平台文档核对)
 examples/generic_http_adapter.py  通用 HTTP 平台适配器: 配置驱动, 密钥只走 env
 sentinel/worker.js    外部哨兵通用版 (Cloudflare Workers 风格, 唤醒版/仅探活版二选一)
@@ -511,7 +512,7 @@ docs/deployment.md    部署清单: keeper 放置/入口层/影子验收/冷恢�
 docs/使用指引.md      通俗版指引: 适合谁/一步步部署/红线/故障排查/FAQ
 docs/访客访问层.md    访客入口规矩: 只落值班机/无感交班时序与极限/禁探活休息机
 docs/验收场景.md      验收场景清单: 已测范围/人工项/物理极限
-docs/production-lessons.md  生产教训: 真实三机审计第 5-9 轮通用教训 (脱敏, 只给原则)
+docs/production-lessons.md  生产教训: 真实三机审计与巡检修复通用教训 (脱敏; 第 12-17 条对应 src/patrol.py 小件, 跨周期验收状态如实标注)
 examples/keeper_main.py  开箱入口: --init / --check / 影子主循环·--once / --execute
 examples/entry_proxy.py  访客入口反代: 只读 duty 目标、禁探活休息机; python3 examples/entry_proxy.py --init <目录> 生成 nginx/Caddy/Worker 配置 (docs/访客访问层.md)
 examples/health_server.py  业务健康示例: /healthz 存活 vs /readyz 就绪 (进程/DB/依赖/版本, 回调或 env 文件可配)

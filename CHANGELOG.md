@@ -5,6 +5,37 @@
 
 ## Unreleased
 
+- 巡检修复经验回补（脱敏，只回补已证实的通用经验）：
+  `docs/production-lessons.md` 新增第 12–17 条——配置完整性
+  校验（节点清单与 receiver 表对账、缺一台持续 degraded、
+  各查各的、校验不探机器）、pending 对账清账（补推前比对
+  对方 `generatedAt` epoch、对方大于等于欠账清账不重发、
+  解析失败不清账、只在交班窗/对方为有效值班机时读对方
+  status）、告警多签名去重（每签名独立 `last_notified`、
+  只在明确健康时清零、未检查/休眠/不可达保留不重复通知、
+  告警带详情）、刚唤醒 unreachable 宽限（示例 3 分钟内
+  只记日志、超宽限或连续两轮才告警并带持续时长、与哨兵
+  冷启动容忍分层）、观测计数（`status_fetch_failed`/
+  `pad_probe_failed`/`eff_unconfirmed` 窗内计数、只观测
+  不改接管逻辑）、状态枚举 stale 变体（`collision-stale`
+  不压缩成实时 `collision`、映射附 stale 标记、未知枚举
+  整包拒收）。新增 `src/patrol.py` 纯函数小件承载上述判定
+  （`config_completeness`、`may_probe_peer_status`、
+  `pending_reconcile_decision`、`AlertDeduper`、
+  `unreachable_alert_decision`、`ObservationCounters`、
+  `normalize_status`、`parse_status_payload`）与
+  `tests/test_patrol.py` 41 项测试。**未实现事项写清**：
+  `patrol.py` 未接入 keeper tick/哨兵、不发请求不送告警
+  不持久化，`load_config` 无 receiver 表字段，runtime 不
+  产生观测计数，已知枚举集合由接入方提供——不接线就不
+  改变运行行为。来源系统验证状态如实标注：本地测试与
+  模拟已过、单机部署后 `configDegraded` 转假、告警去重
+  `notify` 真转假实测；**交班/唤醒跨周期验收尚未完成**，
+  不宣称已验收。README 目录补 `src/patrol.py`。全量回归：
+  Python 890 项 OK（skipped=1，含新增 41 项）、sentinel
+  44/44、`sim/sim_n.py` 与 `sim/extreme.py` 均 exit 0 且
+  结果文件哈希未变。无调度行为变更。
+
 - 生产通用改进脱敏同步：新增 `docs/production-lessons.md`
   （来自真实三机生产审计第 5–9 轮的通用教训，已脱敏、
   架构不同处只给原则不给代码）：fence 上限覆盖签发方
